@@ -12,6 +12,20 @@ SmartPalm answers one question: **does a previously withheld contact now have en
 
 The class has no locks. Serialize updates for one contact. A duplicate timestamp cannot promote a candidate. Backward jumps of less than half the counter range are rejected; use a new session if the clock changes.
 
+## From a tracked contact to a sample
+
+The [OPD2515 adapter](../include/smartpalm/opd2515.hpp) separates two decisions that are easy to conflate: **what this contact looks like now** and **whether to remember it as a palm for future contacts**.
+
+| Evidence on this scan | `quality()` | Effect on a pending candidate |
+| --- | --- | --- |
+| The tracker marks the contact as a palm. | `blocked` | Reject until lift, even if the shape would otherwise qualify. |
+| Clear, stable signal; compact shape; sufficient density. | `tip` | Test the reference and motion criteria below. |
+| Anything else. | `uncertain` | Clear consecutive evidence but keep the original deadline. |
+
+For this profile, compact means 2–12 active electrodes, a short-axis diameter greater than zero and at most 13 mm, and an aspect ratio in Q8 units from 256 through 419. Density must meet a positive sensor threshold. These are sensor measurements, not cells in a screen-coverage test.
+
+A single weak palm sign can block a contact on the current scan without affecting the next touch nearby. `remember_palm` records a current palm only if the evidence is stronger than one sign or the same track also met the palm criterion on the preceding scan. Pass the previous **raw** flag, not the helper's return value. Otherwise a repeated weak sign may never enter history.
+
 ## Decisions and lifecycle
 
 | Decision | Host action |
@@ -35,7 +49,7 @@ and 4 |P|² < |F|²
 
 This compares **magnitudes**, not direction or change in the distance between contacts. A palm that travels exactly half as far still yields hold. The last condition is omitted in the history-only case. A change of reference, uncertain signal, or loss of palm identity breaks the run, not the overall deadline. The deadline starts on the first update and is inclusive. No timeout promotes a contact.
 
-For the OPD2515 profile, the inputs are native panel pixels, not UI points. The example uses 3 consecutive samples, 40 px and a 250 ms review limit. These are initial engineering values, not universal defaults. In `remember_palm`, the third argument means **the previous scan's raw palm shape on the same track**; it is not the last return value of this function. The helper concerns writing history, not detecting live palms.
+For the OPD2515 profile, the inputs are native panel pixels, not UI points. The example uses 3 consecutive samples, 40 px and a 250 ms review limit. These are initial engineering values, not universal defaults.
 
 ## Porting checklist
 

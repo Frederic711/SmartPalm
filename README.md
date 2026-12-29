@@ -12,6 +12,8 @@ A tablet sees a small contact next to a palm. Is it a finger moving on its own, 
 
 **b–c · Simulation.** The SmartPalm prototype picked up the swipe on the third scan. PadGuard missed it. Neither driver mistook a change of grip for a swipe.
 
+[Decision flow](#how-smartpalm-recognizes-a-swipe) · [Swipe interruption](#when-a-swipe-stops-halfway) · [Grid photos](#touch-grid-photos)
+
 ## Try it in 30 seconds
 
 ```sh
@@ -32,6 +34,20 @@ time   tip x   still palm        moving palm
 ```
 
 The example uses invented coordinates, not a latency benchmark. Both traces start 200 px apart. Only the motion of the reference palm changes.
+
+## How SmartPalm recognizes a swipe
+
+**A moving grip can look like a swipe if you only watch the fingertip.** The [portable filter](include/smartpalm/smartpalm.hpp) compares two movements instead. Only unreported, ambiguous contacts near a palm need this check.
+
+![One scan of a candidate. Invalid input ends the contact. An admitted swipe continues. Pending contacts need a clear fingertip and evidence of independent motion.](docs/figures/candidate-flow.png)
+
+[Edit the flowchart](docs/figures/candidate-flow.drawio) · [Reference profile](include/smartpalm/opd2515.hpp) · [Boundary cases](tests/candidate.cpp)
+
+1. **Measure from a stable starting point.** Use the first clear sample of the current run as the origin for each contact. Compare net displacement, not the sum of small steps. Otherwise, jitter alone can add up to a swipe.
+2. **Compare the two distances.** In the OPD2515 example, three consecutive qualifying samples and at least 40 px of fingertip displacement are required. With a tracked palm, the fingertip must move **more than twice** as far as the palm. At 40 px versus 20 px, keep waiting. At 41 px versus 20 px, motion can start.
+3. **Keep the original deadline.** A weak sample or an unmatched live palm clears the run. Changing the reference starts a new run. Neither restarts the 250 ms clock. The comparison is skipped only when a past palm prompted review and no live palm remains.
+
+When the evidence is sufficient, the filter returns `start_motion` exactly once. The driver rechecks the target and starts at the current point, without replaying withheld samples. The deadline applies only while waiting: it does not cut off a long swipe.
 
 ## Where it fits
 
@@ -67,6 +83,24 @@ cmake -S . -B build
 cmake --build build
 ctest --test-dir build --output-on-failure
 ```
+
+## When a swipe stops halfway
+
+**Synthetic illustration, not a device recording.** Follow the blue line to the right edge of the spiral. The finger trace stops there, but the strongest touch signal continues around the outside.
+
+![Scripted example: the blue finger trace ends at 4.36 s and the last 36 peak samples are shown in red through 5.94 s.](docs/figures/swipe-gap-synthetic.png)
+
+The illustration cuts off the finger trace at sample 99 of 135 (4.36 s). Red marks the remaining 36 peak samples through 5.94 s. Only the gray and red paths on the left are smoothed. A signal peak can come from a palm, so **red means suspected filtering, not 36 confirmed errors**. The cutoff is scripted, not output from this library.
+
+**Driver prototype 2.1.** When a finger changes direction, the pointer may stay still for one scan. For an established single-finger swipe, the prototype can withhold one scan if contact area alone briefly crosses the threshold after that pause. It continues only if the next scan confirms a clear, compact fingertip on the same track. Otherwise it cancels. This mid-swipe check is separate from the portable filter’s decision to **start** motion.
+
+## Touch grid photos
+
+| Before · 100% | After · 96% |
+| :---: | :---: |
+| [![Before: every grid cell is green.](docs/figures/grid-before.png)](docs/figures/grid-before.png) | [![After: 24 grid cells remain dark along the lower edge.](docs/figures/grid-after.png)](docs/figures/grid-after.png) |
+
+These are two photographs cropped and corrected for perspective. The percentages show how much of the 672-cell grid had responded when each photo was taken. The second photo still shows 24 unlit cells. A coverage snapshot cannot tell us why a cell stayed dark or whether a continuous swipe was interrupted.
 
 ## Help tune another device
 
