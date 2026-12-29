@@ -106,6 +106,30 @@ static bool profile() {
     return true;
 }
 
+static bool after_delivery() {
+    using Origin = RoutedStroke::Origin;
+    using Action = RoutedStroke::Action;
+    // An ordinary contact can be stationary. No movement threshold to keep it.
+    RoutedStroke tip(17, 1, Origin::ordinary);
+    RoutedStroke recovered(18, 1, Origin::recovered);
+    CHECK(tip.follow(17, 1) == Action::keep);
+    CHECK(recovered.follow(18, 1) == Action::motion_only);
+    // A reused slot with a different contact generation cannot inherit a press.
+    CHECK(tip.follow(19, 1) == Action::cancel);
+    CHECK(tip.follow(17, 1) == Action::silent);
+    CHECK(recovered.follow(18, 1) == Action::motion_only);
+    CHECK(recovered.follow(18, 2) == Action::cancel);
+    CHECK(recovered.cancel() == Action::silent);
+
+    RoutedStroke interrupted(20, 1, Origin::ordinary);
+    CHECK(interrupted.cancel() == Action::cancel);
+    CHECK(interrupted.follow(20, 1) == Action::silent);
+    RoutedStroke invalid(21, 0, Origin::ordinary);
+    CHECK(invalid.follow(21, 1) == Action::silent);
+    return true;
+}
+
 int main() {
-    return voting() && continuity() && bounds() && profile() ? EXIT_SUCCESS : EXIT_FAILURE;
+    return voting() && continuity() && bounds() && profile() && after_delivery()
+        ? EXIT_SUCCESS : EXIT_FAILURE;
 }

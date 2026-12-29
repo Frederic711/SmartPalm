@@ -1,6 +1,6 @@
 # Integrating SmartPalm
 
-SmartPalm answers one question: **does a previously withheld contact now have enough evidence of independent motion?** It consumes tracked contacts, not raw capacitance, and never issues HID reports.
+Two decisions happen at different points in the driver. `Candidate` asks whether a previously withheld contact has shown independent motion. The optional `RoutedStroke` asks whether a contact already delivered to a trackpad is still the same contact on the same target. Neither sends HID reports.
 
 ## Input contract
 
@@ -50,6 +50,30 @@ and 4 |P|² < |F|²
 This compares **magnitudes**, not direction or change in the distance between contacts. A palm that travels exactly half as far still yields hold. The last condition is omitted in the history-only case. A change of reference, uncertain signal, or loss of palm identity breaks the run, not the overall deadline. The deadline starts on the first update and is inclusive. No timeout promotes a contact.
 
 For the OPD2515 profile, the inputs are native panel pixels, not UI points. The example uses 3 consecutive samples, 40 px and a 250 ms review limit. These are initial engineering values, not universal defaults.
+
+## After the first delivery
+
+The [OPD2515 port](../ports/opd2515) can track a finger across a turn even when its footprint transiently looks like a palm. The portable equivalent is opt-in. Keep the existing `Candidate` API for admission; construct **one** `RoutedStroke` per physical contact only after the original target actually receives it. A coordinate inside a rectangle, a queued event, or a `start_motion` decision alone does not count as delivery.
+
+```cpp
+#include <smartpalm/smartpalm.hpp>
+
+int main() {
+    using Stroke = smartpalm::RoutedStroke;
+    // The router just delivered a recovered swipe to surface generation 41.
+    Stroke s(17, 41, Stroke::Origin::recovered);
+    if (s.follow(17, 41) != Stroke::Action::motion_only) return 1;
+    if (s.follow(17, 42) != Stroke::Action::cancel) return 2;
+    return s.follow(17, 41) == Stroke::Action::silent ? 0 : 3;
+}
+```
+
+- Use nonzero **generation tokens** for the physical track and the input target. Include rotation and session changes. Neither a recycled HID slot nor a rectangle is sufficient. A track may leave the rectangle without losing its original owner.
+- For a delivered ordinary finger, `keep` leaves the host's normal click and drag rules intact. For a recovered candidate, `motion_only` never grants a click. Keep the no-tap rule for the whole gesture, including changes of finger count.
+- Match the track **before** classifying new palm evidence. While an accepted stroke remains valid, do not pass it back through the admission gate or let a transient increase in its area suppress a neighbour. Continue normal signal processing and tracking.
+- On a genuine lift, finish through the host's normal release path and discard the object. On lost tracking, revoked permissions, sleep or explicit interruption, call `cancel()` instead. A changed generation passed to `follow` also returns `cancel` once. Release only the **old** owner. Later calls return `silent`; no delayed down, tap or restart.
+
+This cannot correct a palm that was mistaken for a finger at first delivery or detect a swap the tracker itself missed. Keep new-contact checks and test accidental activation as well as missed motion. The [synthetic board probe](../ports/opd2515/probe.cpp) exercises the driver implementation, not this wrapper.
 
 ## Porting checklist
 

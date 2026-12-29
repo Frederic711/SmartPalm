@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#include <smartpalm/opd2515.hpp>
+#include <smartpalm/smartpalm.hpp>
 #include <stdio.h>
 
 using namespace smartpalm;
@@ -15,7 +15,9 @@ static const char* label(Decision d) {
 }
 
 int main() {
-    Candidate swipe(opd2515::config), fragment(opd2515::config);
+    // Illustrative units, sample count and timeout, not hardware defaults.
+    constexpr Config example{40, 3, 250};
+    Candidate swipe(example), fragment(example);
     puts("Synthetic traces | Same tip, different palm");
     puts("time   tip x   still palm        moving palm");
     for (uint32_t i=0; i<3; ++i) {

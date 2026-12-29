@@ -1,0 +1,2154 @@
+diff --git a/board/opd2515/package/Opd2515RegionPad.h b/board/opd2515/package/Opd2515RegionPad.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..617410502b5fc5ebcbe6b42ab9ac3dda76fe1e60
+--- /dev/null
++++ b/board/opd2515/package/Opd2515RegionPad.h
+@@ -0,0 +1,290 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// RegionPad v1. Shared by the control device, RemoteDeck and host tests.
++// Never changes the global touch mode or either of OPD's keyboard rectangles.
++#pragma once
++#include "Opd2515TouchGesture.h"
++#include "Opd2515KbdProto.h"
++
++namespace opd2515_region {
++namespace k = opd2515_kbd;
++namespace t = opd2515_touch;
++constexpr uint8_t reportId = 9, version = 1, setRegion = 0x52, status = 0x53;
++constexpr uint8_t active = 1, reverse = 2, tapDrag = 4;
++constexpr uint32_t maxSlots = k::kMaxTouchSlots;
++constexpr uint64_t timeoutMs = 750;
++using Packet = uint8_t[16];
++
++// Extend the driver's collection, not the shared OPDTouchControl keyboard
++// protocol. Keep the stock reports byte-for-byte, including their usages.
++constexpr uint8_t stockDescriptor[] = { OPD2515_VENDOR_CTRL_WITH_KBD_DESC };
++constexpr uint8_t regionFeature[] = {
++    0x85, reportId, 0x09, 0x04, 0x15, 0x00, 0x26, 0xff, 0x00,
++    0x75, 0x08, 0x95, sizeof(Packet)-1, 0xb1, 0x02
++};
++struct ControlDescriptor {
++    uint8_t bytes[sizeof(stockDescriptor)+sizeof(regionFeature)];
++};
++constexpr ControlDescriptor makeDescriptor() {
++    constexpr unsigned end=sizeof(stockDescriptor)-1;
++    static_assert(stockDescriptor[end]==0xc0, "expected outer HID End Collection");
++    ControlDescriptor d={};
++    for (unsigned i=0;i<end;i++) d.bytes[i]=stockDescriptor[i];
++    for (unsigned i=0;i<sizeof(regionFeature);i++) d.bytes[end+i]=regionFeature[i];
++    d.bytes[end+sizeof(regionFeature)]=stockDescriptor[end];
++    return d;
++}
++
++struct Config {
++    k::KbdDirectRect rect;
++    uint8_t flags, corner, gain, rotation;
++};
++inline bool same(const Config &a, const Config &b) {
++    return k::packDirectRect(a.rect) == k::packDirectRect(b.rect) &&
++           a.flags==b.flags && a.corner==b.corner && a.gain==b.gain && a.rotation==b.rotation;
++}
++inline bool valid(const Config &c) {
++    if (!c.flags) return same(c,Config{});
++    if (!(c.flags&active) || (c.flags&~7u) || c.rotation>3 || c.gain<6 || c.gain>30) return false;
++    const auto &r=c.rect;
++    if (r.x1>k::kSensorMaxX || r.y1>k::kSensorMaxY || r.x1<=r.x0 || r.y1<=r.y0) return false;
++    const uint32_t w=r.x1-r.x0+1u,h=r.y1-r.y0+1u;
++    // A floating pad only. Never accept full-panel or empty rectangles.
++    return w>=48 && h>=48 && w*h<=k::kSensorWidth*k::kSensorHeight*2u/3u;
++}
++inline uint8_t checksum(const Packet &p) {
++    uint8_t c=0xad;
++    for (unsigned i=0;i<15;i++) c^=p[i];
++    return c;
++}
++inline void encode(const Config &c,Packet &p) {
++    p[0]=reportId;p[1]=version;p[2]=setRegion;p[3]=c.flags;
++    const uint64_t r=k::packDirectRect(c.rect);
++    for (unsigned i=0;i<8;i++) p[4+i]=uint8_t(r>>(8*i));
++    p[12]=c.corner;p[13]=c.gain;p[14]=c.rotation;p[15]=checksum(p);
++}
++inline bool decode(const Packet &p,Config &c) {
++    if (p[0]!=reportId || p[1]!=version || p[2]!=setRegion || p[15]!=checksum(p)) return false;
++    uint64_t r=0;
++    for (unsigned i=0;i<8;i++) r|=uint64_t(p[4+i])<<(8*i);
++    const Config next={k::unpackDirectRect(r),p[3],p[12],p[13],p[14]};
++    if (!valid(next)) return false;
++    c=next;
++    return true;
++}
++
++// Control callbacks only publish a short lease. Only the physical touch worker
++// owns the recognizer. No blocking, allocation or I/O while exchanging snapshots.
++struct Lease {
++    Config config;
++    uint64_t until;
++    uint32_t generation, modeSeq;
++    bool live(uint64_t now,uint32_t seq) const {
++        return config.flags && seq==modeSeq && now<until;
++    }
++};
++struct Channel {
++    uint32_t busy;
++    Lease request;
++    bool write(Config c,uint64_t now,uint32_t seq) {
++        if (__atomic_exchange_n(&busy,1u,__ATOMIC_ACQUIRE)) return false;
++        if (!request.live(now,seq) || !same(c,request.config)) ++request.generation;
++        request.config=c;
++        request.modeSeq=seq;
++        request.until=c.flags ? now+timeoutMs : 0;
++        __atomic_store_n(&busy,0u,__ATOMIC_RELEASE);
++        return true;
++    }
++    bool read(Lease &last) {
++        if (__atomic_exchange_n(&busy,1u,__ATOMIC_ACQUIRE)) return false;
++        last=request;
++        __atomic_store_n(&busy,0u,__ATOMIC_RELEASE);
++        return true;
++    }
++};
++struct Frame {
++    uint32_t n, cancel;
++    int32_t x[maxSlots],y[maxSlots],id[maxSlots],w[maxSlots];
++    uint8_t ew[maxSlots],eh[maxSlots];
++    bool emitScreen;
++    t::GestureOutput pointer;
++};
++inline uint32_t slot(int32_t id) {return id<0 ? 0u : uint32_t(id)%maxSlots;}
++inline bool resizeCorner(const Config &c,int32_t x,int32_t y) {
++    if (!c.corner || !k::directRectContains(c.rect,x,y)) return false;
++    int32_t u,v,a,b,d,e;
++    t::physToLogicalPx(x,y,c.rotation,u,v);
++    t::physToLogicalPx(c.rect.x0,c.rect.y0,c.rotation,a,b);
++    t::physToLogicalPx(c.rect.x1,c.rect.y1,c.rotation,d,e);
++    return (a>d?a:d)-u+(b>e?b:e)-v<=c.corner;
++}
++// Read-only routing snapshot. Used both to validate delayed contacts and
++// to dispatch them without a second read of mutable mode / keyboard rectangles.
++struct Surface {
++    uint32_t mode=t::kModeTouch, epoch=0, generation=0;
++    uint8_t rotation=0;
++    k::KbdDirectRect key1={}, key2={};
++    const Config *pad=nullptr;
++    bool blocked=false;
++    bool inPad(int32_t x,int32_t y) const {
++        return !blocked && mode==t::kModeTouch && pad && (pad->flags & active) &&
++               rotation==pad->rotation && k::directRectContains(pad->rect,x,y) &&
++               !resizeCorner(*pad,x,y);
++    }
++    uint64_t key(int32_t x,int32_t y) const {
++        if (blocked) return 0;
++        const uint64_t high=uint64_t(epoch)<<32;
++        if (mode==t::kModeTrackpad) {
++            if (k::directRectContains(key1,x,y) || k::directRectContains(key2,x,y)) return 0;
++            return high | 2u;
++        }
++        if (mode!=t::kModeTouch) return 0;
++        if (pad && k::directRectContains(pad->rect,x,y)) {
++            // Resize depends on the existing chord. Never begin a delayed ID there.
++            if (resizeCorner(*pad,x,y)) return 0;
++            return high | 0x80000000u | (generation & 0x7fffffffu);
++        }
++        return high | 1u;
++    }
++};
++// A still pointer sample is not a lift. Keep weaker turn evidence
++// distinct from steady motion; it must never qualify a general palm.
++struct PadMotion {
++    uint32_t mask;
++    bool turn;
++};
++struct Router {
++    k::KbdTouchSplitState split;
++    t::TouchGestureEngine gesture;
++    Config config;
++    uint32_t generation, padMask, screenMask, drainMask;
++    bool enabled() const {return config.flags!=0;}
++    // Never inherit a stale screen owner (e.g. an up hidden by pen priority).
++    // Only the first dispatch can start a chord. Thereafter the *same* pad
++    // must own the ID, even when the contact crosses the pad boundary.
++    bool acceptsLanding(uint32_t id,bool first) const {
++        if (id>=maxSlots || !enabled() || drainMask || (screenMask & (1u<<id))) return false;
++        if (first) return !padMask && !screenMask && split.owner[id]==k::kSlotOwnerNone;
++        return (padMask & (1u<<id)) && split.owner[id]==k::kSlotOwnerDirectTouch;
++    }
++    // A mode/lease change can happen between HBP and dispatch. A recovered
++    // contact must never become a fresh screen touch or mouse-down. Once
++    // removed here its ID also leaves padMask, so it stays silent until lift.
++    void retainOwned(Frame &f,uint32_t padOnly,bool direct) const {
++        // Lease changes keep the old chord in route() solely to drain it.
++        // Dropping the last ID here would look like a lift before it happened.
++        const uint32_t keep=direct && (enabled() || drainMask) ? padMask : 0u;
++        const uint32_t revoked=padOnly & ~keep;
++        removeRevoked(f,revoked);
++    }
++    static void removeRevoked(Frame &f,uint32_t revoked) {
++        if (!revoked) return;
++        uint32_t n=0;
++        for (uint32_t i=0;i<f.n;++i) {
++            const uint32_t bit=1u<<slot(f.id[i]);
++            if (revoked & bit) {f.cancel|=bit; continue;}
++            if (i!=n) {
++                f.id[n]=f.id[i]; f.x[n]=f.x[i]; f.y[n]=f.y[i];
++                f.w[n]=f.w[i]; f.ew[n]=f.ew[i]; f.eh[n]=f.eh[i];
++            }
++            n++;
++        }
++        f.n=n;
++    }
++    // Only the previously routed ID can qualify, never a hit test on the new
++    // (possibly very wide) blob. Motion unlock alone still permits a tap.
++    PadMotion movingFinger(const Lease &l,uint64_t now,uint32_t seq,uint8_t rot) const {
++        const auto &g=gesture;
++        if (!padMask || (padMask & (padMask-1u)) || screenMask || drainMask ||
++            !enabled() || !l.live(now,seq) || generation!=l.generation || config.rotation!=rot ||
++            g.prevRawMask!=padMask || g.prevFingers!=1 || g.peakFingers!=1 ||
++            !g.motionUnlocked || g.maxTravel<=g.cfg.tapMaxMovePx || g.gestureFired ||
++            !g.tpAnchorValid || g.liftLocked || g.cancelledGesturePeers ||
++            g.heldButtons || g.pulseButton || g.tapDragging || g.dragLockPending ||
++            uint32_t(now)-g.lastMs>g.cfg.pauseGapMs) return {};
++        if (!g.tpStillFrames) return {padMask,false};
++        // Quantization at a reversal can repeat one position. Never bridge
++        // multiple still samples or initiate movement from rest.
++        if (g.tpStillFrames==1u && g.tpSpeedQ8>0) return {padMask,true};
++        return {};
++    }
++    // Returns true when a held mouse button needs an explicit up. Never
++    // transplant an in-flight pad finger into a screen contact on revocation.
++    bool sync(const Lease &l,uint64_t now,uint32_t seq,bool allowed) {
++        const bool live=allowed && l.live(now,seq);
++        if (enabled()==live && (!live || generation==l.generation)) return false;
++        const bool release=gesture.heldButtons || gesture.pulseButton;
++        drainMask|=padMask;
++        config=live ? l.config : Config{};
++        generation=l.generation;
++        t::initGestureEngine(gesture);
++        if (live) {
++            auto &g=gesture.cfg;
++            g.displayRotation=config.rotation;
++            g.gainNum=config.gain;
++            g.naturalScroll=!(config.flags&reverse);
++            g.enableTapDrag=(config.flags&tapDrag)!=0;
++            g.enableThreeFingerDrag=true;
++            g.enableDragLock=g.enableSmartZoom=g.enableSwipeNav=false;
++            g.enableThreeFingerLookup=g.enableTwoFingerPinch=g.enableRightEdgeNotif=false;
++            g.enableShowDesktopPinch=g.enableFourFingerToggle=g.enableEdgeFilter=false;
++        }
++        return release;
++    }
++    void clearSlots() {
++        k::resetKbdTouchSplitContacts(split);
++        padMask=screenMask=drainMask=0;
++    }
++    // Preserve ownership of fingers already on screen when the pad opens.
++    // With no lease the original frame (including cancel-only frames) goes
++    // straight to the stock path, with no filtering or extra mouse reports.
++    void observeNative(uint32_t n,const int32_t *ids) {
++        clearSlots();
++        for (uint32_t i=0;i<n && i<maxSlots;i++) {
++            const auto bit=slot(ids[i]);
++            split.owner[bit]=k::kSlotOwnerTrackpad;
++            screenMask|=1u<<bit;
++        }
++    }
++    t::GestureOutput tick(uint32_t ms) {
++        return enabled() && t::gestureNeedsTick(gesture) ? t::processGestureTick(gesture,ms) : t::GestureOutput{};
++    }
++    void route(Frame &f,uint32_t count,const int32_t *xs,const int32_t *ys,const int32_t *ids,
++               const int32_t *ws,const uint8_t *ew,const uint8_t *eh,uint32_t cancel,uint32_t ms,
++               uint32_t motionMask=0u) {
++        // Use the *original* slot IDs and keep the entire contact lifetime.
++        // In the existing OPD splitter, "direct" is the inside group.
++        // Here inside goes to the relative pointer, outside to direct touch.
++        if (count>maxSlots) count=maxSlots;
++        if (!padMask && config.corner) {
++            for (uint32_t i=0;i<count;i++) {
++                auto &owner=split.owner[slot(ids[i])];
++                if (!owner && resizeCorner(config,xs[i],ys[i])) owner=k::kSlotOwnerTrackpad;
++            }
++        }
++        const auto part=k::splitTrackpadTouchesForDirectRects(split,config.rect,{},count,xs,ys,ids,ws);
++        const uint32_t prior=padMask;
++        padMask=0;
++        for (uint32_t i=0;i<part.directCount;i++) padMask|=1u<<slot(part.directIds[i]);
++        f.cancel=cancel & screenMask;
++        f.emitScreen=part.tpCount || screenMask || f.cancel;
++        screenMask=0;
++        for (uint32_t i=0;i<count;i++) {
++            const uint32_t bit=1u<<slot(ids[i]);
++            if (padMask&bit) continue;
++            const uint32_t j=f.n++;
++            f.x[j]=xs[i]; f.y[j]=ys[i]; f.id[j]=ids[i]; f.w[j]=ws[i];
++            f.ew[j]=ew[i]; f.eh[j]=eh[i];
++            screenMask|=bit;
++        }
++        if (drainMask) {
++            // Suppress the rest of this chord, including new contacts in it.
++            drainMask=padMask;
++        } else if (enabled() && (prior || padMask)) {
++            f.pointer=t::processGestureFrame(gesture,t::kModeTrackpad,part.directCount,
++                          part.directXs,part.directYs,part.directIds,ms,cancel & prior,motionMask & padMask);
++            // Regional pad can only produce relative HID mouse reports.
++            f.pointer.keyAction=t::kGestKeyNone;
++        }
++    }
++};
++} // namespace opd2515_region
+diff --git a/board/opd2515/package/Opd2515TouchFlow.h b/board/opd2515/package/Opd2515TouchFlow.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f437d10a5596d98d5ad51f102a689ec5cf04e673
+--- /dev/null
++++ b/board/opd2515/package/Opd2515TouchFlow.h
+@@ -0,0 +1,74 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Passive per-frame accounting. No new HID protocol or contact ownership.
++// Classification is in sensor space, before routing. No positions, IDs or
++// timestamps are retained. The reader can only obtain aggregate counts.
++#pragma once
++#include "Opd2515TouchHbp.h"
++#include "Opd2515RegionPad.h"
++
++namespace opd2515_flow {
++namespace t = opd2515_touch;
++namespace r = opd2515_region;
++enum Reason : uint32_t {
++    Off, Empty, Output, Palm, Held, Satellite, Edge, Unstable, Mixed, Other, N
++};
++
++inline bool inside(const r::Config &c,int32_t x,int32_t y) {
++    return opd2515_kbd::directRectContains(c.rect,x,y) && !r::resizeCorner(c,x,y);
++}
++inline Reason candidate(const t::HbpEngineState &s,uint32_t b) {
++    const int slot=s.blobToSlot[b];
++    if (slot<0 || (uint32_t)slot>=t::kHbpInternalSlots) return Other;
++    const auto &v=s.slots[slot];
++    if (!v.active) return Other;
++    if (v.candidate.padLanding && v.role==t::kRolePalmSatellite)
++        return s.blobs[b].isPalm ? Palm : Unstable;
++    if (v.padPalmPending) return Palm; // measured as palm; not yet latched
++    if (v.satelliteOrigin) return Satellite;
++    if (v.role==t::kRolePalm) return s.blobs[b].isPalm ? Palm : Held;
++    if (v.role==t::kRoleEdgeGuard) return Edge;
++    if (v.role==t::kRoleFinger && v.stableFrames<2u) return Unstable;
++    return Other;
++}
++// Exactly one bin per HBP step. A valid in-area output wins even when a
++// palm is present. Mixed reasons never silently qualify as a palm frame.
++inline Reason classify(const r::Config &c,const t::HbpEngineState &s,
++                       const t::HbpFrameOutput &out) {
++    if (!c.flags || c.rotation!=s.cfg.displayRotation) return Off;
++    for (uint32_t i=0;i<out.count && i<t::kMaxContacts;++i)
++        if (inside(c,out.xs[i],out.ys[i])) return Output;
++    Reason result=Empty;
++    for (uint32_t i=0;i<s.blobCount && i<t::kHbpMaxPeaks;++i) {
++        const auto &b=s.blobs[i];
++        if (!inside(c,b.px,b.py)) continue;
++        const Reason why=candidate(s,i);
++        if (result!=Empty && result!=why) return Mixed;
++        result=why;
++    }
++    return result;
++}
++
++struct Snapshot { uint32_t total, bin[N]; };
++struct Book {
++    // Single Goodix worker writes one bin, then publishes a completed step.
++    // A concurrent reader cannot accept a torn sum. Unsigned modulo 2^32.
++    uint32_t total, bin[N];
++    void put(Reason why) {
++        __atomic_fetch_add(&bin[why],1u,__ATOMIC_RELAXED);
++        __atomic_fetch_add(&total,1u,__ATOMIC_RELEASE);
++    }
++    bool snapshot(Snapshot &s) const {
++        for (unsigned attempt=0;attempt<4;++attempt) {
++            s.total=__atomic_load_n(&total,__ATOMIC_ACQUIRE);
++            uint32_t sum=0;
++            for (unsigned i=0;i<N;++i) {
++                s.bin[i]=__atomic_load_n(&bin[i],__ATOMIC_RELAXED);
++                sum+=s.bin[i];
++            }
++            __atomic_thread_fence(__ATOMIC_ACQUIRE);
++            if (sum==s.total && s.total==__atomic_load_n(&total,__ATOMIC_RELAXED)) return true;
++        }
++        return false;
++    }
++};
++} // namespace opd2515_flow
+diff --git a/board/opd2515/package/Opd2515TouchGesture.h b/board/opd2515/package/Opd2515TouchGesture.h
+index cd3d737b52a7542bb835b772eab8aafa7b84ab78..566016810d69dd255a1d929ccfbafdf4546d8014 100644
+--- a/board/opd2515/package/Opd2515TouchGesture.h
++++ b/board/opd2515/package/Opd2515TouchGesture.h
+@@ -624,6 +624,8 @@ struct TouchGestureEngine {
+
+     // Gesture epoch tracking (from 0 -> N fingers until back to 0)
+     uint8_t  peakFingers;
++    bool     motionOnlyEpoch; // a recovered swipe may scroll or drag, never tap
++    uint32_t hiddenSwipeMask; // recovered IDs suppressed by the direct gesture layer
+     uint32_t downMs;
+     int32_t  startCx;
+     int32_t  startCy;
+@@ -729,6 +731,7 @@ inline void initGestureEngine(TouchGestureEngine &g) {
+ inline void resetGestureCandidates(TouchGestureEngine &g) {
+     g.prevFingers = 0;
+     g.peakFingers = 0;
++    g.motionOnlyEpoch = false;
+     g.motionUnlocked = false;
+     g.gestureFired = false;
+     g.startedAtBottom = false;
+@@ -770,6 +773,7 @@ inline void resetGestureSession(TouchGestureEngine &g) {
+     resetGestureCandidates(g);
+     g.edgeRejected = false;
+     g.prevRawMask = 0u;
++    g.hiddenSwipeMask = 0u;
+     g.edgeRejectedMask = 0u;
+     g.cancelledGesturePeers = 0u;
+     g.directTouchSuppressedPrev = false;
+@@ -1213,7 +1217,7 @@ inline void processFourFinger(TouchGestureEngine &g, uint32_t mode, uint32_t cou
+     } else if (g.fourActive) {
+         if (count == 0u) {
+             const uint32_t dur = nowMs - g.fourStartMs;
+-            const bool tap = g.fourTapEligible && !g.fourFired;
++            const bool tap = !g.motionOnlyEpoch && g.fourTapEligible && !g.fourFired;
+             if (tap && g.fourPeakFingers == 5u && dur <= 320u && g.fourMaxTravel <= 55) {
+                 // 5-finger brief tap -> Toggle Virtual Keyboard (zero conflict with 4-finger mode switch!)
+                 g.lastFourTapUpMs = 0u;
+@@ -1316,7 +1320,7 @@ inline void processThreeFinger(TouchGestureEngine &g, uint32_t count, int32_t cx
+         if (count == 0u) {
+             const uint32_t dur = nowMs - g.threeStartMs;
+             // Item 2: Three-finger brief tap -> Look Up (Ctrl + Cmd + D)
+-            if (g.cfg.enableThreeFingerLookup && g.threeTapEligible && !g.threeFired &&
++            if (!g.motionOnlyEpoch && g.cfg.enableThreeFingerLookup && g.threeTapEligible && !g.threeFired &&
+                 dur <= 280u && g.threeMaxTravel <= 42) {
+                 g.stats.lookups++;
+                 out.keyAction = kGestKeyLookup;
+@@ -1387,6 +1391,15 @@ inline GestureOutput processGestureTick(TouchGestureEngine &g, uint32_t nowMs) {
+
+ // Main per-frame entry point for both kModeTouch (edge filter + 4-finger mode toggle)
+ // and kModeTrackpad (full virtual relative trackpad + complete macOS Trackpad gestures).
++// A delayed stroke hidden by direct arbitration cannot later appear as a
++// fresh single-scan Down. Other fingers (including reused IDs) are untouched.
++inline void keepHiddenSwipes(TouchGestureEngine &g,uint32_t motionMask,GestureOutput &out) {
++    const uint32_t current=g.prevRawMask & motionMask;
++    const uint32_t blocked=(out.cancelDirectTouch || out.suppressDirectTouch) ? current : out.edgeDropMask;
++    g.hiddenSwipeMask=(g.hiddenSwipeMask | blocked) & current;
++    out.edgeDropMask |= g.hiddenSwipeMask;
++}
++
+ inline GestureOutput processGestureFrame(
+     TouchGestureEngine &g,
+     uint32_t mode,
+@@ -1395,7 +1408,8 @@ inline GestureOutput processGestureFrame(
+     const int32_t *ys,
+     const int32_t *ids,
+     uint32_t nowMs,
+-    uint32_t cancelMask = 0u
++    uint32_t cancelMask = 0u,
++    uint32_t motionMask = 0u
+ ) {
+     GestureOutput out = {};
+     g.stats.frames++;
+@@ -1495,11 +1509,20 @@ inline GestureOutput processGestureFrame(
+     }
+     g.prevRawMask = curRawMask;
+
++    // Only participants count. A rejected bezel grip must not suppress an
++    // unrelated tap. Keep this across pauses and 1->2 rebases of maxTravel.
++    if (!g.prevFingers && !g.fourActive && !g.threeActive) g.motionOnlyEpoch=false;
++    if (curRawMask & ~g.edgeRejectedMask & motionMask) {
++        g.motionOnlyEpoch=true;
++        g.lastTapUpMs=g.lastTwoTapUpMs=g.lastFourTapUpMs=0;
++    }
++
+     // Don't reinterpret a staggered lift as a fresh tap. Preserve native delivery
+     // for ordinary direct touches, and suppression for an already claimed gesture.
+     g.cancelledGesturePeers &= curRawMask;
+     if (g.cancelledGesturePeers != 0u) {
+         out.suppressDirectTouch = g.directTouchSuppressedPrev;
++        if (mode==kModeTouch) keepHiddenSwipes(g,motionMask,out);
+         return out;
+     }
+
+@@ -1532,6 +1555,7 @@ inline GestureOutput processGestureFrame(
+                 g.stats.directCancels++;
+             }
+             g.directTouchSuppressedPrev = out.suppressDirectTouch && (count > 0u);
++            keepHiddenSwipes(g,motionMask,out);
+         }
+         g.prevFingers = static_cast<uint8_t>(count);
+         g.prevCx = cx;
+@@ -1609,12 +1633,12 @@ inline GestureOutput processGestureFrame(
+         g.accMoveX = g.accMoveY = 0;
+         g.accScrollX = g.accScrollY = 0;
+
+-        if (count == 1u && g.dragLockPending) {
++        if (!g.motionOnlyEpoch && count == 1u && g.dragLockPending) {
+             // Item 4: Resume locked drag seamlessly within 420ms grace window!
+             g.dragLockPending = false;
+             g.tapDragging = true;
+             g.heldButtons |= 0x01u;
+-        } else if (g.cfg.enableTapDrag && count == 1u && g.lastTapUpMs != 0u &&
++        } else if (!g.motionOnlyEpoch && g.cfg.enableTapDrag && count == 1u && g.lastTapUpMs != 0u &&
+                    (nowMs - g.lastTapUpMs) <= g.cfg.dblTapGapMs &&
+                    iabs32(cx - g.lastTapUpX) <= 64 && iabs32(cy - g.lastTapUpY) <= 64) {
+             // Double-tap-and-hold (tap-and-drag)
+@@ -1819,7 +1843,7 @@ inline GestureOutput processGestureFrame(
+                 g.heldButtons &= static_cast<uint8_t>(~0x01u);
+                 buttonChanged = true;
+             }
+-        } else if (!g.gestureFired && !g.twoPinchActive && !g.threeFired && !g.fourActive && out.keyAction == kGestKeyNone) {
++        } else if (!g.motionOnlyEpoch && !g.gestureFired && !g.twoPinchActive && !g.threeFired && !g.fourActive && out.keyAction == kGestKeyNone) {
+             if (g.peakFingers == 1u && dur <= g.cfg.tapMaxDurMs && g.maxTravel <= g.cfg.tapMaxMovePx) {
+                 // Item 5: Corner Secondary Click (bottom-left=1, bottom-right=2) in logical screen space
+                 const int32_t cornerW = (logMaxX + 1) / 4;
+diff --git a/board/opd2515/package/Opd2515TouchHbp.h b/board/opd2515/package/Opd2515TouchHbp.h
+index 6f9cb715b7eb5fc35594873967f3d231e9756311..8cd10922fa66a5f6b2f1b48a4bce2ced2c97a21b 100644
+--- a/board/opd2515/package/Opd2515TouchHbp.h
++++ b/board/opd2515/package/Opd2515TouchHbp.h
+@@ -18,6 +18,7 @@
+ #include <string.h>
+
+ #include "Opd2515TouchProto.h"
++#include "Opd2515RegionPad.h"
+
+ namespace opd2515_touch {
+
+@@ -34,7 +35,7 @@ enum ContactRole : uint8_t {
+     kRoleFinger        = 1,
+     kRoleEdgeGuard     = 2, // stationary contact inside logical L/R bezel guard band
+     kRolePalm          = 3, // large/flat/elongated palm or heel (one-way ratchet until lift!)
+-    kRolePalmSatellite = 4, // small fragment near an active/recent palm
++    kRolePalmSatellite = 4, // unreported near-palm candidate, not a confirmed palm
+     kRoleCancelled     = 5, // previously reported finger demoted to palm/edge/satellite
+ };
+
+@@ -119,16 +120,39 @@ struct HbpBlob {
+     bool     touchesBorder;
+     bool     elongatedAlongBorder;
+     bool     isPalm;
++    bool     singlePalmSign;
+ };
+
++// A contact may only start reporting in the same input surface in which it
++// began. This is a routing guard, not a different classifier for each surface.
++struct HbpCandidate {
++    uint64_t surface;
++    int32_t x, y;                  // physical origin, then first reported position
++    int32_t palmX, palmY;
++    int8_t palmSlot;
++    uint8_t good;
++    uint8_t rotation;
++    bool motion;                   // recovered stroke, never a delayed tap
++    bool travelled;
++    bool firstPadReport;           // a lost first delivery is not a later touchdown
++    bool padLanding;               // initially borderline, not a satellite or a cancelled ID
++};
++
++enum PadHold : uint8_t { kNoHold, kMotionHold, kTurnHold };
+ struct HbpTrackSlot {
+     bool            active;
+     bool            everPalm;      // one-way ratchet: never revert Palm -> Finger until full lift
+     bool            everCancelled; // once cancelled mid-touch, stay silent until full lift
+     ContactRole     role;
+     int8_t          hidSlot;       // 0..kMaxContacts-1 if currently emitted, else -1
++    bool            satelliteOrigin; // pending or irrevocably rejected by proximity
++    bool            wasPalmShape;    // last scan only, independent of role latch
++    HbpCandidate    candidate;
+     uint16_t        ageFrames;
+     uint16_t        stableFrames;  // consecutive frames above low-SNR threshold
++    PadHold         padPalmPending; // one withheld scan, never a cancelled slot
++    bool            padOnly;        // routing constraint until lift, NOT a recovery budget
++    uint8_t         padClean;       // consecutive compact samples since last pause
+     int32_t         rawX;
+     int32_t         rawY;
+     int32_t         smoothX;
+@@ -171,6 +195,8 @@ struct HbpStats {
+     uint32_t idSwapsAvoided;
+ };
+
++enum PadPalmStep : uint8_t { kPadNormal, kPadPause, kPadResume, kPadReject };
++
+ struct HbpFrameOutput {
+     uint32_t count;                      // 0..kMaxContacts active Finger contacts to emit
+     int32_t  xs[kMaxContacts];
+@@ -184,6 +210,17 @@ struct HbpFrameOutput {
+     uint32_t cancelMask;                 // bitmask of external HID slots to cancel (Confidence=0)
+     int32_t  maxValidPeak;
+     uint32_t activeInternalCount;        // total tracked contacts including palms/edges
++    PadPalmStep padStep;
++    bool turnPause; // subset of kPadPause; no coordinates or persistent ID
++    uint32_t padOnlyMask; // recovered contacts, valid for the original regional route only
++    uint32_t motionMask;  // never start tap-drag from a promoted swipe
++    uint32_t satNew, satHistory, satResume, satCancel; // per scan, not contact coordinates
++    uint8_t areaRecheck, areaStart, areaAdmit, areaLatch, otherLatch;
++    // Withhold a suspect scan, NOT an empty report: an empty report lifts
++    // the finger. Leave the previous position, filter and HID ownership intact.
++    bool shouldPublish(uint32_t previousCount) const {
++        return padStep != kPadPause && (count || previousCount || cancelMask);
++    }
+ };
+
+ struct HbpEngineState {
+@@ -713,6 +750,7 @@ inline void hbpSegmentBlobs(HbpEngineState &st, const int32_t *posDelta, uint32_
+                                   (b.elongatedAlongBorder || b.aspectQ8 >= 430); // aspect >= 1.68
+             const bool hugeMajor = (b.major01Mm >= 210); // >= 21.0 mm (2x normal fingertip)
+             b.isPalm = hugeArea || wideBoth || edgeLong || hugeMajor;
++            b.singlePalmSign = (int(hugeArea)+int(wideBoth)+int(edgeLong)+int(hugeMajor)) == 1;
+         }
+     }
+ }
+@@ -853,6 +891,91 @@ inline bool hbpIsNearRecentPalm(const HbpEngineState &st, int32_t px, int32_t py
+     return false;
+ }
+
++// Closest *live* palm; a single weak shape may be relevant on this scan
++// without being evidence for the next 250 ms.
++inline int hbpLivePalm(const HbpEngineState &st, const HbpBlob &tip) {
++    int best = -1;
++    int64_t limit = int64_t(st.cfg.palmSatRadiusPx) * st.cfg.palmSatRadiusPx;
++    for (uint32_t b=0; b<st.blobCount; ++b) {
++        const HbpBlob &p = st.blobs[b];
++        if (!p.isPalm) continue;
++        const int64_t dx = tip.px-p.px, dy = tip.py-p.py;
++        const int64_t d2 = dx*dx + dy*dy;
++        if (d2 <= limit) { best = int(b); limit = d2; }
++    }
++    return best;
++}
++
++// A single criterion is not necessarily weak (e.g. a very long heel).
++// The measured counterexample crosses ONLY the area boundary by one cell.
++// Do not soften the span, major-axis or edge guards.
++inline bool hbpBorderlineArea(const HbpBlob &b,const HbpConfig &cfg) {
++    const int32_t excess=int32_t(b.areaTaxels)-cfg.palmAreaTaxels;
++    return b.isPalm && b.singlePalmSign && excess>=0 && excess<=1;
++}
++inline bool hbpCompactTip(const HbpBlob &b,const HbpConfig &cfg,bool clear) {
++    return clear && b.areaTaxels>=2 && b.areaTaxels<=12 &&
++           b.minor01Mm<=130 && b.aspectQ8<420 && b.density>=cfg.thresh;
++}
++constexpr uint8_t kPadProofScans=3;
++
++// Only review unpublished contacts. No new debounce on ordinary fingers.
++// Net displacement, not accumulated jitter. Distances use panel pixels;
++// one sensor pitch is ~52 px. These are initial bounds, not calibrated rates.
++inline bool hbpReviewSwipe(HbpCandidate &q, const HbpEngineState &st,
++                           const HbpBlob &b, bool clear, int palm, uint32_t born) {
++    const bool compact=hbpCompactTip(b,st.cfg,clear);
++    // Rebase if the observed palm changes. Never measure relative motion
++    // against the old location of a different palm.
++    const int parent = palm < 0 ? -1 : st.blobToSlot[palm];
++    if (palm>=0 && parent<0) { q.good=0; return false; }
++    const bool replaced = parent>=0 && (born & (1u<<uint32_t(parent)));
++    if (!compact || !q.good || parent != q.palmSlot || replaced) {
++        q.x=b.px; q.y=b.py; q.palmSlot=int8_t(parent);
++        if (palm>=0) { q.palmX=st.blobs[palm].px; q.palmY=st.blobs[palm].py; }
++        q.good = compact ? 1 : 0;
++        return false;
++    }
++    if (q.good < kPadProofScans) ++q.good;
++    const int32_t dx=b.px-q.x, dy=b.py-q.y;
++    const int32_t d2=dx*dx+dy*dy;
++    if (q.good < kPadProofScans || d2 < 40*40) return false;
++    if (palm < 0) return true;
++    const int32_t ax=st.blobs[palm].px-q.palmX, ay=st.blobs[palm].py-q.palmY;
++    return 4*(ax*ax+ay*ay) < d2;
++}
++
++inline void hbpCancelDeferredOnSleep(HbpEngineState &st) {
++    for (auto &slot:st.slots) {
++        if (slot.satelliteOrigin || slot.candidate.motion || slot.candidate.padLanding ||
++            slot.padPalmPending || slot.padOnly) slot.everCancelled=true;
++    }
++}
++
++// Final per-slot check on the Goodix worker. Test the admission anchor,
++// not the moving point: crossing an edge after admission retains ownership.
++inline uint32_t hbpValidateSwipes(HbpEngineState &st, const opd2515_region::Surface &dest,
++                                  opd2515_region::Frame &frame,
++                                  const opd2515_region::Router &region) {
++    uint32_t valid=0, revoked=0;
++    for (auto &sl: st.slots) {
++        if (sl.hidSlot<0 || !sl.active || !sl.candidate.motion) continue;
++        const uint32_t bit=1u<<uint32_t(sl.hidSlot);
++        const auto &q=sl.candidate;
++        if (dest.rotation==q.rotation && dest.key(q.x,q.y)==q.surface &&
++            (!q.padLanding || region.acceptsLanding(uint32_t(sl.hidSlot),q.firstPadReport))) {
++            valid|=bit;
++            continue;
++        }
++        revoked|=bit;
++        sl.everCancelled=true;
++        sl.hidSlot=-1;
++        ++st.stats.singleCancels;
++    }
++    opd2515_region::Router::removeRevoked(frame,revoked);
++    return valid;
++}
++
+ // Main per-frame entry point.
+ // Expects `posDelta` already subtracted from baseline, CMR-cleaned (or call hbpApplyMaskedCmr first),
+ // and sign-flipped so touch contacts are POSITIVE.
+@@ -862,8 +985,11 @@ inline void processHbpFrame(
+     uint32_t rows,
+     uint32_t cols,
+     uint32_t nowMs,
+-    HbpFrameOutput &out
++    HbpFrameOutput &out,
++    opd2515_region::PadMotion motion = {},
++    const opd2515_region::Surface &surface = {}
+ ) {
++    const uint32_t movingPadMask=motion.mask;
+     memset(&out, 0, sizeof(out));
+     st.stats.frames++;
+     if (!posDelta || rows == 0u || cols == 0u || rows * cols > kHbpMaxTaxels) return;
+@@ -884,7 +1010,9 @@ inline void processHbpFrame(
+     // Reserve the previous frame's IDs before releasing unmatched contacts.
+     // A lift and a new contact cannot share an ID in the same HID report.
+     memset(st.hidSlotUsed, 0, sizeof(st.hidSlotUsed));
++    bool hadContact=false;
+     for (uint32_t s = 0; s < kHbpInternalSlots; ++s) {
++        hadContact |= st.slots[s].active;
+         if (st.slots[s].active && st.slots[s].hidSlot >= 0 &&
+             st.slots[s].hidSlot < static_cast<int8_t>(kMaxContacts)) {
+             st.hidSlotUsed[static_cast<uint32_t>(st.slots[s].hidSlot)] = 1u;
+@@ -898,6 +1026,13 @@ inline void processHbpFrame(
+     for (uint32_t s = 0; s < kHbpInternalSlots; ++s) {
+         if (st.slots[s].active && st.slotToBlob[s] < 0) {
+             const HbpTrackSlot &sl = st.slots[s];
++            // A lift immediately after promotion must not look like a new tap.
++            if (sl.hidSlot >= 0 && (sl.padPalmPending ||
++                                    (sl.candidate.motion && !sl.candidate.travelled))) {
++                out.cancelMask |= 1u << uint32_t(sl.hidSlot);
++                if (sl.padPalmPending) out.padStep = kPadReject;
++                st.stats.singleCancels++;
++            }
+             const uint32_t durMs = (nowMs >= sl.downMs) ? (nowMs - sl.downMs) : 0u;
+             if (sl.role == kRoleEdgeGuard && !sl.everPalm && !sl.everCancelled &&
+                 st.cfg.edgeTapMaxMs > 0u && durMs <= st.cfg.edgeTapMaxMs &&
+@@ -918,6 +1053,7 @@ inline void processHbpFrame(
+     }
+
+     // 5. Allocate free internal slots for newly arrived unmatched blobs
++    uint32_t born=0;
+     for (uint32_t b = 0; b < st.blobCount; ++b) {
+         if (st.blobToSlot[b] >= 0) continue;
+         int32_t freeS = -1;
+@@ -925,14 +1061,18 @@ inline void processHbpFrame(
+             if (!st.slots[s].active && st.slotToBlob[s] < 0) { freeS = static_cast<int32_t>(s); break; }
+         }
+         if (freeS < 0) continue;
++        born |= 1u << uint32_t(freeS);
+         st.blobToSlot[b] = static_cast<int8_t>(freeS);
+         st.slotToBlob[static_cast<uint32_t>(freeS)] = static_cast<int8_t>(b);
+     }
+
+-    // 6. Record all palms from this frame BEFORE evaluating satellites
++    // 6. Retain strong or repeated palm shapes only. First-scan weak palms
++    // remain visible to hbpLivePalm, regardless of iteration order.
+     if (st.cfg.palmRejectEnable) {
+         for (uint32_t b = 0; b < st.blobCount; ++b) {
+-            if (st.blobs[b].isPalm) {
++            const int slot = st.blobToSlot[b];
++            if (st.blobs[b].isPalm && (!st.blobs[b].singlePalmSign ||
++                (slot>=0 && st.slots[slot].active && st.slots[slot].wasPalmShape))) {
+                 hbpRecordPalm(st, st.blobs[b].px, st.blobs[b].py, nowMs);
+             }
+         }
+@@ -946,6 +1086,48 @@ inline void processHbpFrame(
+         HbpTrackSlot &sl = st.slots[s];
+         const HbpBlob &bl = st.blobs[static_cast<uint32_t>(bIdx)];
+         const bool isNew = !sl.active;
++        const bool clearMultiTaxelFinger = (bl.peakVal >= (st.cfg.thresh * 115) / 100) &&
++                                           (bl.areaTaxels >= 3u) &&
++                                           (bl.sumW >= st.cfg.thresh * 4);
++        const bool clearSignal = bl.peakVal >= highSnrThresh || clearMultiTaxelFinger;
++        // A single weak palm indication may be a tip rolling mid-stroke.
++        // Never relax touchdown, multi-contact or direct touch.
++        // Stay within two sensor cells of the last accepted peak. The second
++        // scan must independently match the same still-owned finger.
++        if (sl.padPalmPending || (movingPadMask && bl.isPalm)) {
++            const int32_t dr = bl.peakR - sl.lastR, dc = bl.peakC - sl.lastC;
++            const bool same = !isNew && sl.hidSlot >= 0 &&
++                movingPadMask == (1u << uint32_t(sl.hidSlot)) &&
++                sl.role == kRoleFinger && !sl.everPalm && !sl.everCancelled &&
++                st.blobCount == 1u && !out.cancelMask && !st.deferredTapActive &&
++                dr >= -2 && dr <= 2 && dc >= -2 && dc <= 2;
++            if (sl.padPalmPending) {
++                const bool turn=sl.padPalmPending==kTurnHold;
++                sl.padPalmPending=kNoHold;
++                // The old slot's hysteresis alone is not proof of a fingertip.
++                // Never revive an ID after a cancellation.
++                // A turn only borrows one scan. A weaker signal is not
++                // enough to resume it, even if it no longer looks wide.
++                if (same && clearSignal && !bl.isPalm &&
++                    (!turn || hbpCompactTip(bl,st.cfg,clearSignal))) {
++                    sl.padOnly = true;
++                    out.padStep = kPadResume;
++                } else {
++                    sl.everCancelled = true;
++                    out.padStep = kPadReject;
++                }
++            } else if (same && sl.ageFrames>=3u && bl.singlePalmSign &&
++                       (!sl.padOnly || sl.padClean>=kPadProofScans) &&
++                       (!(motion.turn || sl.padOnly) || hbpBorderlineArea(bl,st.cfg))) {
++                if (sl.padOnly) ++out.areaRecheck;
++                sl.padClean=0;
++                sl.padPalmPending=motion.turn ? kTurnHold : kMotionHold;
++                out.turnPause=motion.turn;
++                sl.wasPalmShape = true;
++                out.padStep = kPadPause;
++                continue; // no filter update or coordinates from this sample
++            }
++        }
+         int32_t lx = 0, ly = 0, logMaxX = kPanelMaxX, logMaxY = kPanelMaxY;
+         hbpPhysToLogical(bl.px, bl.py, st.cfg.displayRotation, lx, ly, logMaxX, logMaxY);
+
+@@ -962,7 +1144,8 @@ inline void processHbpFrame(
+             sl.smoothX = bl.px;
+             sl.smoothY = bl.py;
+         }
+-        sl.ageFrames++;
++        sl.wasPalmShape=bl.isPalm;
++        if (sl.ageFrames < 65535u) ++sl.ageFrames;
+
+         // Z-instability damping during rapid touch-down / lift-off prevents tip-roll centroid drift
+         // (mirrors Apple InstabilityFilter::computeZSignalInstability: caps alpha directly so
+@@ -976,6 +1159,14 @@ inline void processHbpFrame(
+                 st.stats.zInstabilityClamps++;
+             }
+         }
++        // Re-arm only on fresh evidence. This never delays a good scan and
++        // does not remove padOnly when the finger becomes eligible again.
++        if (sl.padOnly) {
++            const bool owned=!motion.turn && sl.hidSlot>=0 && movingPadMask==(1u<<uint32_t(sl.hidSlot));
++            if (!owned || st.blobCount!=1 || !hbpCompactTip(bl,st.cfg,clearSignal && !zUnstable))
++                sl.padClean=0;
++            else if (sl.padClean<kPadProofScans) ++sl.padClean;
++        }
+         int32_t prevSmX = sl.smoothX;
+         int32_t prevSmY = sl.smoothY;
+         int32_t fx = bl.px, fy = bl.py;
+@@ -1010,33 +1201,88 @@ inline void processHbpFrame(
+         // Low-SNR debounce: high-SNR single peak OR integrated multi-taxel finger (handles a
+         // real fingertip centered cleanly on the gap between 4 taxels where single-taxel peak
+         // dips ~30% while total integrated energy sumW stays high!) passes on frame 1 (0 delay).
+-        const bool clearMultiTaxelFinger = (bl.peakVal >= (st.cfg.thresh * 115) / 100) &&
+-                                           (bl.areaTaxels >= 3u) &&
+-                                           (bl.sumW >= st.cfg.thresh * 4);
+-        if (bl.peakVal >= highSnrThresh || clearMultiTaxelFinger) {
++        if (clearSignal) {
+             sl.stableFrames = 2u;
+         } else if (sl.stableFrames < 2u) {
+             sl.stableFrames++;
+         }
+
++        // SmartPalm: a nearby palm is a reason to withhold a NEW point, not
++        // proof it belongs to that palm. Keep tracking it without an HID ID.
++        HbpCandidate &q=sl.candidate;
++        // Once routed, follow the original ID even past the border. A revoked
++        // surface cancels the stroke instead of turning it into a screen press.
++        if (q.motion && (q.rotation!=st.cfg.displayRotation ||
++                         surface.key(q.x,q.y)!=q.surface)) sl.everCancelled=true;
++        const bool early = !isNew && sl.ageFrames<=3 && sl.hidSlot>=0 &&
++                           !q.motion && bl.areaTaxels>=12u;
++        const bool inspect = st.cfg.palmRejectEnable && !sl.everPalm &&
++            !sl.everCancelled && !bl.isPalm && (isNew || early || sl.satelliteOrigin);
++        const int live = inspect ? hbpLivePalm(st,bl) : -1;
++        if (inspect && isNew && (live>=0 || hbpIsNearRecentPalm(st,bl.px,bl.py,nowMs))) {
++            sl.satelliteOrigin=true;
++            q.surface=surface.key(bl.px,bl.py);
++            q.rotation=st.cfg.displayRotation;
++            ++out.satNew;
++            if (live<0) ++out.satHistory;
++        }
++        // The original three-scan retroactive cancellation is for palm
++        // fragments. A stale record alone cannot revoke a published ID.
++        if (early && live>=0 && !(clearSignal && bl.minor01Mm<=130 &&
++                                bl.aspectQ8<420 && sl.maxLogTravel>=40)) {
++            sl.everPalm=true;
++            sl.satelliteOrigin=true;
++            ++st.stats.palmSatRejects;
++            ++out.satCancel;
++        }
++
++        // A first borderline area in an otherwise empty regional pad has
++        // no ID yet. Quarantine it; require the existing motion-only proof.
++        // No screen, resize corner, prior chord or already-latched slot.
++        if (isNew && !hadContact && st.blobCount==1 && !st.deferredTapActive &&
++            hbpBorderlineArea(bl,st.cfg) && surface.rotation==st.cfg.displayRotation &&
++            surface.inPad(bl.px,bl.py)) {
++            q.padLanding=true;
++            q.surface=surface.key(bl.px,bl.py);
++            q.rotation=surface.rotation;
++            sl.role=kRolePalmSatellite;
++            ++out.areaStart;
++            continue; // no external ID, no HID down or tap
++        }
++        const bool probation=q.padLanding && !q.motion;
++        if (probation && (st.blobCount!=1 || surface.rotation!=q.rotation ||
++            !hbpCompactTip(bl,st.cfg,clearSignal && !zUnstable))) sl.everCancelled=true;
++
+         // Per-contact role classification (one-way ratchet for Palm & Cancelled!)
+         if (sl.everPalm || bl.isPalm) {
+-            if (!sl.everPalm) st.stats.palmRejects++;
++            if (!sl.everPalm) {
++                st.stats.palmRejects++;
++                if (hbpBorderlineArea(bl,st.cfg)) ++out.areaLatch;
++                else ++out.otherLatch;
++            }
+             sl.everPalm = true;
+             sl.role = kRolePalm;
+         } else if (sl.everCancelled) {
+             sl.role = kRoleCancelled;
+-        } else if (st.cfg.palmRejectEnable && isNew && hbpIsNearRecentPalm(st, bl.px, bl.py, nowMs)) {
+-            sl.everPalm = true; // lock satellite until lift
+-            sl.role = kRolePalmSatellite;
+-            st.stats.palmSatRejects++;
+-        } else if (st.cfg.palmRejectEnable && !isNew && sl.ageFrames <= 3u &&
+-                   sl.hidSlot >= 0 && hbpIsNearRecentPalm(st, bl.px, bl.py, nowMs) &&
+-                   bl.areaTaxels >= 12u) {
+-            // Fragment landed slightly before main palm blob formed -> retroactive cancel!
+-            sl.everPalm = true;
+-            sl.role = kRolePalmSatellite;
+-            st.stats.palmSatRejects++;
++        } else if (sl.satelliteOrigin || probation) {
++            if (isNew) ++st.stats.palmSatRejects;
++            const bool bezel = st.cfg.edgeGuardEnable && st.cfg.edgeMarginPx>0 &&
++                (sl.downLogX<st.cfg.edgeMarginPx || sl.downLogX>logMaxX-st.cfg.edgeMarginPx);
++            const bool inward = (sl.downLogX<st.cfg.edgeMarginPx ? lx-sl.downLogX : sl.downLogX-lx)
++                                >= st.cfg.edgeUnlockPx;
++            if (!q.surface || q.rotation!=st.cfg.displayRotation ||
++                uint32_t(nowMs-sl.downMs)>st.cfg.palmSatHoldMs ||
++                q.surface!=surface.key(bl.px,bl.py) || q.surface!=surface.key(fx,fy)) {
++                sl.everCancelled=true;
++                sl.role=kRoleCancelled;
++            } else if (hbpReviewSwipe(q,st,bl,clearSignal && !zUnstable,live,born) &&
++                       (!bezel || inward)) {
++                sl.satelliteOrigin=false;
++                sl.role=kRoleFinger;
++                q.motion=true;
++            } else {
++                sl.role=kRolePalmSatellite;
++            }
+         } else if (st.cfg.edgeGuardEnable && st.cfg.edgeMarginPx > 0) {
+             const bool inLeftEdge  = (sl.downLogX < st.cfg.edgeMarginPx);
+             const bool inRightEdge = (sl.downLogX > (logMaxX - st.cfg.edgeMarginPx));
+@@ -1081,7 +1327,8 @@ inline void processHbpFrame(
+         if (sl.stableFrames < 2u) continue;
+
+         // Bind a persistent external HID slot (0..kMaxContacts-1)
+-        if (sl.hidSlot < 0) {
++        const bool firstReport = sl.hidSlot < 0;
++        if (firstReport) {
+             for (uint32_t hs = 0; hs < kMaxContacts; ++hs) {
+                 if (!st.hidSlotUsed[hs]) {
+                     sl.hidSlot = static_cast<int8_t>(hs);
+@@ -1090,9 +1337,24 @@ inline void processHbpFrame(
+                 }
+             }
+         }
+-        if (sl.hidSlot < 0 || out.count >= kMaxContacts) continue;
++        if (sl.hidSlot < 0 || out.count >= kMaxContacts) {
++            if (q.motion) sl.everCancelled=true; // never deliver late when a slot frees
++            continue;
++        }
+
+         uint32_t oi = out.count++;
++        if (sl.padOnly) out.padOnlyMask |= 1u << uint32_t(sl.hidSlot);
++        if (q.motion) {
++            q.firstPadReport=q.padLanding && firstReport;
++            out.motionMask |= 1u << uint32_t(sl.hidSlot);
++            if (firstReport) {
++                q.x=fx; q.y=fy;
++                if (q.padLanding) ++out.areaAdmit;
++                else ++out.satResume;
++            } else if ((fx>q.x ? fx-q.x : q.x-fx)+(fy>q.y ? fy-q.y : q.y-fy)>90) {
++                q.travelled=true;
++            }
++        }
+         out.xs[oi] = sl.smoothX;
+         out.ys[oi] = sl.smoothY;
+         out.ids[oi] = sl.hidSlot;
+diff --git a/board/opd2515/package/Opd2515TouchHid.cpp b/board/opd2515/package/Opd2515TouchHid.cpp
+index 241eb4c5e290ca968e8fd103c7dd4b2c51fd6212..9f84eee53273616ec8ded50b75f198c92cf84a44 100644
+--- a/board/opd2515/package/Opd2515TouchHid.cpp
++++ b/board/opd2515/package/Opd2515TouchHid.cpp
+@@ -40,6 +40,8 @@
+ #include "Opd2515TouchProto.h"
+ #include "Opd2515TouchGesture.h"
+ #include "Opd2515KbdProto.h"
++#include "Opd2515RegionPad.h"
++#include "Opd2515TouchFlow.h"
+ #include "Opd2515Sensors.h"
+ #include "Opd2515StylusProto.h"
+
+@@ -67,8 +69,10 @@ extern volatile uint8_t  opd2515_touch_eh[10];
+ extern volatile uint32_t opd2515_touch_cancel_mask;
+ extern volatile uint32_t opd2515_touch_rotation;
+ extern volatile uint64_t opd2515_touch_capture_abs;
+-void opd2515_touch_set_sink(void (*sink)(void *), void *ctx);
++void opd2515_touch_set_sink(void (*sink)(void *, uint32_t, opd2515_touch::HbpEngineState *), void *ctx);
++void opd2515_smart_surface(opd2515_region::Surface *surface);
+ void opd2515_touch_hid_tick(void);
++void opd2515_region_pad_service(bool sleeping);
+ void opd2515_touch_hid_static_init(void) __asm__("__GLOBAL__sub_I_Opd2515TouchHid.cpp");
+ }
+
+@@ -232,12 +236,10 @@ const uint8_t kRelTrackpadDescriptor[] = {
+ };
+
+ // Dedicated Vendor-Defined Control HID (VID 0x27c6, PID 0x9969, UsagePage 0xFF00,
+-// Feature Report ID 6 = TouchControlPacket v2 + Report ID 7 = KbdInjectPacket v1).
++// Feature Reports: 6 TouchControlPacket v2, 7 KbdInjectPacket v1, 9 RegionPad v1).
+ // Allows non-root macOS apps to read/write touch config & inject 6KRO keys with zero TCC prompts.
+ __attribute__((section("__DATA_CONST,__const")))
+-const uint8_t kVendorCtrlDescriptor[] = {
+-    OPD2515_VENDOR_CTRL_WITH_KBD_DESC
+-};
++constexpr auto kVendorCtrlDescriptor = opd2515_region::makeDescriptor();
+
+ // Native Digitizer / Pen (UsagePage 0x0d, Usage 0x02 / 0x20 Stylus, Report ID 8, 10 bytes)
+ // for OPPO Pencil 3 via Goodix GT9966 HBP type=0x05 + BLE live pressure.
+@@ -307,6 +309,14 @@ static volatile uint32_t gMouseSpawning = 0;
+ static volatile uint32_t gDriverMatched = 0;
+ static opd2515_touch::GestureConfig gActiveCfg = opd2515_touch::defaultGestureConfig();
+ static volatile uint32_t gCfgSeq = 0;     // seqlock-style version for lock-free config sync into gGesture
++namespace rp = opd2515_region;
++static rp::Channel gRegionChannel = {};
++static volatile uint32_t gRegionOn=0, gRegionEpoch=1, gRegionWake=0;
++static volatile uint32_t gRegionBadLen=0,gRegionBadRead=0,gRegionMalformed=0;
++static volatile uint32_t gRegionBusy=0,gRegionRejected=0,gRegionBadGet=0;
++static volatile uint32_t gRegionFrames=0,gRegionOutputs=0,gRegionReleases=0;
++static volatile uint64_t gRegionPulse=0;
++static IOReturn regionControl(IOMemoryDescriptor *report,bool write);
+ static volatile uint32_t gCtrlGetCount = 0;
+ static volatile uint32_t gCtrlSetCount = 0;
+
+@@ -673,7 +683,7 @@ public:
+         } else if (kind == kDevTrackpad) {
+             *out = IOBufferMemoryDescriptor::withBytes(kRelTrackpadDescriptor, sizeof(kRelTrackpadDescriptor), kIODirectionNone);
+         } else if (kind == kDevControl) {
+-            *out = IOBufferMemoryDescriptor::withBytes(kVendorCtrlDescriptor, sizeof(kVendorCtrlDescriptor), kIODirectionNone);
++            *out = IOBufferMemoryDescriptor::withBytes(kVendorCtrlDescriptor.bytes, sizeof(kVendorCtrlDescriptor.bytes), kIODirectionNone);
+         } else if (kind == kDevStylus) {
+             *out = IOBufferMemoryDescriptor::withBytes(kStylusDescriptor, sizeof(kStylusDescriptor), kIODirectionNone);
+         } else {
+@@ -685,6 +695,7 @@ public:
+     IOReturn getReport(IOMemoryDescriptor *report, IOHIDReportType type, IOOptionBits options) override {
+         if (!report || type != kIOHIDReportTypeFeature) return kIOReturnUnsupported;
+         uint8_t id = static_cast<uint8_t>(options & 0xffu);
++        if (kind == kDevControl && id == rp::reportId) return regionControl(report,false);
+         if (kind == kDevTouch && id == kTouchReportId) {
+             uint8_t feat[2] = { kTouchReportId, kMaxContacts };
+             return report->writeBytes(0, feat, sizeof(feat)) == sizeof(feat) ? kIOReturnSuccess : kIOReturnNoSpace;
+@@ -737,6 +748,7 @@ public:
+         if (kind == kDevKeyboard && type == kIOHIDReportTypeOutput) return kIOReturnSuccess;
+         if ((kind == kDevControl || kind == kDevTrackpad) && type == kIOHIDReportTypeFeature && report) {
+             uint8_t id = static_cast<uint8_t>(options & 0xffu);
++            if (kind == kDevControl && id == rp::reportId) return regionControl(report,true);
+             if (kind == kDevControl && id == opd2515_kbd::kKbdInjectReportId) {
+                 return handleKbdInjectSetReport(report);
+             }
+@@ -824,6 +836,7 @@ public:
+             setProperty("Opd2515TouchMode", static_cast<unsigned long long>(__atomic_load_n(&gActiveMode, __ATOMIC_ACQUIRE)), 32);
+             setProperty("Opd2515TouchModeSeq", static_cast<unsigned long long>(__atomic_load_n(&gModeSeq, __ATOMIC_ACQUIRE)), 32);
+         } else if (kind == kDevControl) {
++            setProperty("Opd2515RegionPadVersion", static_cast<unsigned long long>(rp::version), 32);
+             setProperty("Opd2515TouchMode", static_cast<unsigned long long>(__atomic_load_n(&gActiveMode, __ATOMIC_ACQUIRE)), 32);
+             setProperty("Opd2515TouchModeSeq", static_cast<unsigned long long>(__atomic_load_n(&gModeSeq, __ATOMIC_ACQUIRE)), 32);
+             uint32_t oseq = 0u;
+@@ -854,7 +867,7 @@ public:
+         } else if (kind == kDevTrackpad) {
+             IOLog("OPD2515-HID: Opd2515TouchHid(trackpad) started (Rel X/Y + Wheel + AC Pan)\n");
+         } else if (kind == kDevControl) {
+-            IOLog("OPD2515-HID: Opd2515TouchHid(ctrl) started (VID 0x27c6 PID 0x9969 Vendor 0xFF00 Feature ID 6+7)\n");
++            IOLog("OPD2515-HID: Opd2515TouchHid(ctrl) started (VID 0x27c6 PID 0x9969 Vendor 0xFF00 Feature ID 6+7+9)\n");
+         } else {
+             IOLog("OPD2515-HID: Opd2515TouchHid(kbd) started (VID 0x0627 PID 0x0001 ANSI Keyboard + Consumer)\n");
+         }
+@@ -941,6 +954,55 @@ static uint64_t hidNowMs64() {
+     return ns / 1000000ULL;
+ }
+
++// ID 9 uses a separate channel: never aliases report 6 (system mode)
++// or 7 (keys, keyboard rectangles and their watchdog).
++static IOReturn regionControl(IOMemoryDescriptor *report,bool write) {
++    rp::Packet p={};
++    const IOByteCount n=report->getLength();
++    if (n!=sizeof(p) && n!=sizeof(p)-1) {
++        __atomic_fetch_add(&gRegionBadLen,1u,__ATOMIC_RELAXED);return kIOReturnBadArgument;
++    }
++    const unsigned skip=n==sizeof(p) ? 0u : 1u;
++    const uint32_t epoch=__atomic_load_n(&gRegionEpoch,__ATOMIC_ACQUIRE);
++    const uint32_t mode=__atomic_load_n(&gActiveMode,__ATOMIC_ACQUIRE);
++    const uint32_t rot=__atomic_load_n(&opd2515_touch_rotation,__ATOMIC_ACQUIRE)&3u;
++    p[0]=rp::reportId;
++    if (!write) {
++        p[1]=rp::version;p[2]=rp::status;p[3]=uint8_t(mode);
++        p[4]=uint8_t(__atomic_load_n(&gRegionOn,__ATOMIC_ACQUIRE));
++        // Only the most recent *regional* click pulse, never global events,
++        // keycodes or positions. Distinguishes pointer clicks over our panel.
++        const uint64_t pulse=__atomic_load_n(&gRegionPulse,__ATOMIC_ACQUIRE);
++        if (pulse && hidNowMs64()-(pulse>>2)<160u) {
++            p[5]=uint8_t(pulse&3u);
++            for (unsigned i=0;i<4;i++) p[6+i]=uint8_t(pulse>>(2+8*i));
++        }
++        const uint32_t frames=__atomic_load_n(&gRegionFrames,__ATOMIC_RELAXED);
++        for (unsigned i=0;i<4;i++) p[10+i]=uint8_t(frames>>(8*i));
++        p[14]=uint8_t(rot);p[15]=rp::checksum(p);
++        if (report->writeBytes(0,p+skip,n)==n) return kIOReturnSuccess;
++        __atomic_fetch_add(&gRegionBadGet,1u,__ATOMIC_RELAXED);return kIOReturnNoSpace;
++    }
++    if (report->readBytes(0,p+skip,n)!=n) {
++        __atomic_fetch_add(&gRegionBadRead,1u,__ATOMIC_RELAXED);return kIOReturnBadArgument;
++    }
++    rp::Config c={};
++    if (!rp::decode(p,c)) {
++        __atomic_fetch_add(&gRegionMalformed,1u,__ATOMIC_RELAXED);return kIOReturnBadArgument;
++    }
++    if (c.flags && (mode!=opd2515_touch::kModeTouch || c.rotation!=rot ||
++                    !__atomic_load_n(&gDriverMatched,__ATOMIC_ACQUIRE) ||
++                    !__atomic_load_n(&gTrackpadDev,__ATOMIC_ACQUIRE) ||
++                    opd2515_sleep_on_its_way() || opd2515_buttons_is_screen_off())) {
++        __atomic_fetch_add(&gRegionRejected,1u,__ATOMIC_RELAXED);return kIOReturnNotReady;
++    }
++    if (!gRegionChannel.write(c,hidNowMs64(),epoch)) {
++        __atomic_fetch_add(&gRegionBusy,1u,__ATOMIC_RELAXED);return kIOReturnBusy;
++    }
++    __atomic_store_n(&gRegionWake,1u,__ATOMIC_RELEASE);
++    return kIOReturnSuccess;
++}
++
+ void reportPmUserActivity(const char *reason = "Opd2515UserActivity") {
+     if (IOPMrootDomain *pm = IOService::getPMRootDomain()) {
+         IOService *src = __atomic_load_n(&gKbdDev, __ATOMIC_ACQUIRE);
+@@ -1519,6 +1581,7 @@ static uint32_t hidNowMs() {
+ // macOS IOHIDPointerEventTranslator bitwise-ORs button masks across all pointer senders,
+ // so wiping gGesture.heldButtons/pulseButton without sending buttons=0 leaves left-click stuck.
+ static void resetGestureAndReleaseTrackpad() {
++    __atomic_add_fetch(&gRegionEpoch,1u,__ATOMIC_ACQ_REL);
+     const bool hadBtn = (gGesture.heldButtons != 0u || gGesture.pulseButton != 0u);
+     opd2515_touch::resetGestureSession(gGesture);
+     opd2515_kbd::resetKbdTouchSplitContacts(gKbdTouchSplit);
+@@ -1654,15 +1717,16 @@ static void dispatchTouchFrameInternal(uint32_t count, const int32_t *xs, const
+                                        const int32_t *ids, const int32_t *ws, uint32_t nowMs,
+                                        uint64_t captureAbs = 0ULL,
+                                        const uint8_t *ew = nullptr, const uint8_t *eh = nullptr,
+-                                       uint32_t cancelMask = 0u) {
+-    const uint32_t mode = __atomic_load_n(&gActiveMode, __ATOMIC_ACQUIRE);
++                                       uint32_t cancelMask = 0u, uint32_t motionMask = 0u,
++                                       const rp::Surface *dest = nullptr) {
++    const uint32_t mode = dest ? dest->mode : __atomic_load_n(&gActiveMode, __ATOMIC_ACQUIRE);
+     if (!__atomic_load_n(&gDriverMatched, __ATOMIC_ACQUIRE)) return;
+     syncGestureConfigIfNeeded();
+
+     if (mode == opd2515_touch::kModeTrackpad) {
+-        const opd2515_kbd::KbdDirectRect rect1 = opd2515_kbd::unpackDirectRect(
++        const opd2515_kbd::KbdDirectRect rect1 = dest ? dest->key1 : opd2515_kbd::unpackDirectRect(
+             __atomic_load_n(&gKbdDirectRectPacked, __ATOMIC_ACQUIRE));
+-        const opd2515_kbd::KbdDirectRect rect2 = opd2515_kbd::unpackDirectRect(
++        const opd2515_kbd::KbdDirectRect rect2 = dest ? dest->key2 : opd2515_kbd::unpackDirectRect(
+             __atomic_load_n(&gKbdDirectRect2Packed, __ATOMIC_ACQUIRE));
+         const opd2515_kbd::KbdTouchSplitResult split = opd2515_kbd::splitTrackpadTouchesForDirectRects(
+             gKbdTouchSplit, rect1, rect2, count, xs, ys, ids, ws);
+@@ -1674,12 +1738,12 @@ static void dispatchTouchFrameInternal(uint32_t count, const int32_t *xs, const
+         }
+         if (split.emitTrackpadFrame) {
+             opd2515_touch::GestureOutput go = opd2515_touch::processGestureFrame(
+-                gGesture, mode, split.tpCount, split.tpXs, split.tpYs, split.tpIds, nowMs, cancelMask);
++                gGesture, mode, split.tpCount, split.tpXs, split.tpYs, split.tpIds, nowMs, cancelMask, motionMask);
+             applyGestureOutput(go);
+         }
+     } else if (mode == opd2515_touch::kModeTouch) {
+         opd2515_touch::GestureOutput go = opd2515_touch::processGestureFrame(
+-            gGesture, mode, count, xs, ys, ids, nowMs, cancelMask);
++            gGesture, mode, count, xs, ys, ids, nowMs, cancelMask, motionMask);
+         if (Opd2515TouchHid *t = __atomic_load_n(&gTouchDev, __ATOMIC_ACQUIRE)) {
+             if (go.cancelDirectTouch) {
+                 t->sendTouchCancelFrame(captureAbs);
+@@ -1724,12 +1788,87 @@ static void dispatchTouchFrameInternal(uint32_t count, const int32_t *xs, const
+     }
+ }
+
+-void dispatchTouchSink(void *) {
+-    uint32_t count = 0;
+-    uint32_t cancelMask = 0u;
++// Only the Goodix sampling thread operates these objects. No second
++// user-space cursor, full-screen mode toggle, or event monitor is involved.
++static rp::Router region={};
++static rp::Lease regionLease={};
++static opd2515_flow::Book gPadFlow={};
++static uint32_t gPadCancels=0, gPadDraining=0;
++static uint32_t gPadPause=0, gPadResume=0, gPadReject=0, gTurnPause=0;
++static uint32_t gAreaRecheck=0, gAreaStart=0, gAreaAdmit=0, gAreaLatch=0, gOtherLatch=0;
++static uint32_t gSatNew=0, gSatHistory=0, gSatResume=0, gSatCancel=0;
++static void postRegion(const opd2515_touch::GestureOutput &out) {
++    if (!out.emitTrackpad || __atomic_load_n(&gActiveMode,__ATOMIC_ACQUIRE)!=opd2515_touch::kModeTouch ||
++        regionLease.modeSeq!=__atomic_load_n(&gRegionEpoch,__ATOMIC_ACQUIRE)) return;
++    if (auto *tp=__atomic_load_n(&gTrackpadDev,__ATOMIC_ACQUIRE)) {
++        if (out.buttons && region.gesture.pulseButton && !region.gesture.heldButtons &&
++            !out.relX && !out.relY && !out.scrollV && !out.scrollH) {
++            __atomic_store_n(&gRegionPulse,(hidNowMs64()<<2)|(out.buttons&3u),__ATOMIC_RELEASE);
++        }
++        tp->sendTrackpadReport(out.buttons,out.relX,out.relY,out.scrollV,out.scrollH);
++        __atomic_fetch_add(&gRegionOutputs,1u,__ATOMIC_RELAXED);
++    }
++}
++static void serviceRegion(bool sleeping) {
++    if (!region.enabled() && !__atomic_load_n(&gRegionWake,__ATOMIC_ACQUIRE)) return;
++    const uint32_t epoch=__atomic_load_n(&gRegionEpoch,__ATOMIC_ACQUIRE);
++    const bool direct=__atomic_load_n(&gActiveMode,__ATOMIC_ACQUIRE)==opd2515_touch::kModeTouch;
++    if (__atomic_exchange_n(&gRegionWake,0u,__ATOMIC_ACQ_REL)) {
++        if (!gRegionChannel.read(regionLease)) __atomic_store_n(&gRegionWake,1u,__ATOMIC_RELEASE);
++    }
++    const uint64_t now=hidNowMs64();
++    const bool allowed=direct && !sleeping && !__atomic_load_n(&gStylusCancelledTouch,__ATOMIC_ACQUIRE) &&
++        !opd2515_buttons_is_screen_off() && !opd2515_sleep_on_its_way() &&
++        regionLease.config.rotation==(__atomic_load_n(&opd2515_touch_rotation,__ATOMIC_ACQUIRE)&3u);
++    const bool release=region.sync(regionLease,now,epoch,allowed);
++    if (release && direct) {
++        if (auto *tp=__atomic_load_n(&gTrackpadDev,__ATOMIC_ACQUIRE)) {
++            tp->sendTrackpadReport(0,0,0,0,0);
++            __atomic_fetch_add(&gRegionReleases,1u,__ATOMIC_RELAXED);
++        }
++    }
++    if (!region.enabled()) __atomic_store_n(&gRegionPulse,0ULL,__ATOMIC_RELEASE);
++    __atomic_store_n(&gRegionOn,region.enabled()?1u:0u,__ATOMIC_RELEASE);
++    if (!direct || sleeping) region.clearSlots();
++    if (region.enabled()) postRegion(region.tick(uint32_t(now)));
++}
++
++static bool penExcludesFinger() {
++    if (!__atomic_load_n(&gStylusPenPalmMode,__ATOMIC_ACQUIRE)) return false;
++    const uint64_t pen=__atomic_load_n(&gStylusActiveAbs,__ATOMIC_ACQUIRE);
++    if (!pen) return false;
++    uint64_t ns=0;
++    const uint64_t now=mach_absolute_time();
++    if (now<pen) return true;
++    absolutetime_to_nanoseconds(now-pen,&ns);
++    return ns<kStylusPalmRejectNs;
++}
++
++// Keep the split output frame out of the seqlock reader's stack frame.
++__attribute__((noinline))
++static void dispatchRegionFrame(const rp::Frame &in, uint32_t frameMs, uint64_t captureAbs,
++                                uint32_t motionMask, const rp::Surface &dest) {
++    rp::Frame f{};
++    // The router replaces padMask, so count revoked participants first.
++    if (in.cancel & region.padMask)
++        __atomic_fetch_add(&gPadCancels,1u,__ATOMIC_RELAXED);
++    region.route(f,in.n,in.x,in.y,in.id,in.w,in.ew,in.eh,in.cancel,frameMs,motionMask);
++    if (region.drainMask && region.padMask)
++        __atomic_fetch_add(&gPadDraining,1u,__ATOMIC_RELAXED);
++    if (f.emitScreen)
++        dispatchTouchFrameInternal(f.n,f.x,f.y,f.id,f.w,frameMs,captureAbs,f.ew,f.eh,f.cancel,motionMask,&dest);
++    if (region.padMask) __atomic_fetch_add(&gRegionFrames,1u,__ATOMIC_RELAXED);
++    postRegion(f.pointer);
++}
++
++void dispatchTouchSink(void *, uint32_t padOnlyMask, opd2515_touch::HbpEngineState *swipes) {
++    rp::Frame input={};
++    auto &count=input.n;
++    auto &cancelMask=input.cancel;
+     uint64_t captureAbs = 0ULL;
+-    int32_t xs[kMaxContacts] = {}, ys[kMaxContacts] = {}, ids[kMaxContacts] = {}, ws[kMaxContacts] = {};
+-    uint8_t ew[kMaxContacts] = {}, eh[kMaxContacts] = {};
++    auto &xs=input.x, &ys=input.y, &ids=input.id, &ws=input.w;
++    auto &ew=input.ew, &eh=input.eh;
++    static_assert(rp::maxSlots>=kMaxContacts,"regional input buffer too small");
+     for (unsigned tries = 0; tries < 4; ++tries) {
+         uint32_t s1 = __atomic_load_n(&opd2515_touch_seq, __ATOMIC_ACQUIRE);
+         if (s1 & 1u) continue;
+@@ -1755,26 +1894,37 @@ void dispatchTouchSink(void *) {
+
+     // Pen-priority palm rejection: suppress/cancel concurrent finger contacts while stylus
+     // is active (controlled by gStylusPenPalmMode) or within 150 ms after lift.
+-    const uint32_t palmMode = __atomic_load_n(&gStylusPenPalmMode, __ATOMIC_ACQUIRE);
+-    const uint64_t penAbs = (palmMode != 0u) ? __atomic_load_n(&gStylusActiveAbs, __ATOMIC_ACQUIRE) : 0ULL;
+-    if (penAbs != 0ULL) {
+-        const uint64_t nowPen = mach_absolute_time();
+-        uint64_t dtPenNs = 0ULL;
+-        if (nowPen >= penAbs) absolutetime_to_nanoseconds(nowPen - penAbs, &dtPenNs);
+-        if (nowPen < penAbs || dtPenNs < kStylusPalmRejectNs) {
+-            if (__atomic_exchange_n(&gStylusCancelledTouch, 1u, __ATOMIC_ACQ_REL) == 0u) {
+-                if (Opd2515TouchHid *t = __atomic_load_n(&gTouchDev, __ATOMIC_ACQUIRE)) {
+-                    t->sendTouchCancelFrame(captureAbs);
+-                }
+-                resetGestureAndReleaseTrackpad();
++    if (penExcludesFinger()) {
++        if (__atomic_exchange_n(&gStylusCancelledTouch, 1u, __ATOMIC_ACQ_REL) == 0u) {
++            if (Opd2515TouchHid *t = __atomic_load_n(&gTouchDev, __ATOMIC_ACQUIRE)) {
++                t->sendTouchCancelFrame(captureAbs);
+             }
+-            if (count > 0) __atomic_fetch_add(&gStylusPalmDrops, 1u, __ATOMIC_RELAXED);
+-            return;
++            resetGestureAndReleaseTrackpad();
+         }
+-        __atomic_store_n(&gStylusCancelledTouch, 0u, __ATOMIC_RELEASE);
++        if (count > 0) __atomic_fetch_add(&gStylusPalmDrops, 1u, __ATOMIC_RELAXED);
++        return;
++    }
++    __atomic_store_n(&gStylusCancelledTouch, 0u, __ATOMIC_RELEASE);
++
++    const uint32_t frameMs=hidNowMs();
++    if (__atomic_load_n(&gActiveMode,__ATOMIC_ACQUIRE)==opd2515_touch::kModeTouch) serviceRegion(false);
++    rp::Surface dest{};
++    if (swipes) opd2515_smart_surface(&dest);
++    else dest.mode=__atomic_load_n(&gActiveMode,__ATOMIC_ACQUIRE);
++    const bool direct=dest.mode==opd2515_touch::kModeTouch;
++    const uint32_t motionMask=swipes ? opd2515_touch::hbpValidateSwipes(*swipes,dest,input,region) : 0;
++    if (padOnlyMask) region.retainOwned(input,padOnlyMask,direct);
++    if (direct) {
++        if (!region.enabled() && !region.padMask) {
++            region.observeNative(count,ids);
++            dispatchTouchFrameInternal(count,xs,ys,ids,ws,frameMs,captureAbs,ew,eh,cancelMask,motionMask,&dest);
++        } else {
++            dispatchRegionFrame(input,frameMs,captureAbs,motionMask,dest);
++        }
++    } else {
++        region.clearSlots();
++        dispatchTouchFrameInternal(count,xs,ys,ids,ws,frameMs,captureAbs,ew,eh,cancelMask,motionMask,swipes?&dest:nullptr);
+     }
+-
+-    dispatchTouchFrameInternal(count, xs, ys, ids, ws, hidNowMs(), captureAbs, ew, eh, cancelMask);
+     if (count > 0) {
+         uint64_t now = mach_absolute_time(), dtNs = 0, nowNs = 0;
+         absolutetime_to_nanoseconds(now, &nowNs);
+@@ -2272,6 +2422,113 @@ void opd2515_touch_hid_set_mode(uint32_t mode) {
+     }
+ }
+
++// Called by the same Goodix worker as serviceRegion and route. This borrows
++// the existing lease only; it never claims a new finger or renews the lease.
++void opd2515_region_motion(uint8_t rotation, rp::PadMotion *out) {
++    *out={};
++    if (!region.padMask || __atomic_load_n(&gActiveMode,__ATOMIC_ACQUIRE)!=opd2515_touch::kModeTouch ||
++        __atomic_load_n(&gStylusCancelledTouch,__ATOMIC_ACQUIRE) ||
++        rotation!=(__atomic_load_n(&opd2515_touch_rotation,__ATOMIC_ACQUIRE)&3u)) return;
++    *out=region.movingFinger(regionLease,hidNowMs64(),__atomic_load_n(&gRegionEpoch,__ATOMIC_ACQUIRE),rotation);
++}
++
++// Same worker as serviceRegion. Zero forbids a deferred touchdown. No user
++// space query, lease refresh, app identification or change to the HID format.
++void opd2515_smart_surface(rp::Surface *s) {
++    s->epoch=__atomic_load_n(&gRegionEpoch,__ATOMIC_ACQUIRE);
++    s->rotation=uint8_t(__atomic_load_n(&opd2515_touch_rotation,__ATOMIC_ACQUIRE)&3u);
++    s->mode=__atomic_load_n(&gActiveMode,__ATOMIC_ACQUIRE);
++    s->blocked=penExcludesFinger() || opd2515_buttons_is_screen_off() || opd2515_sleep_on_its_way();
++    if (s->mode==opd2515_touch::kModeTrackpad) {
++        s->key1=opd2515_kbd::unpackDirectRect(__atomic_load_n(&gKbdDirectRectPacked,__ATOMIC_ACQUIRE));
++        s->key2=opd2515_kbd::unpackDirectRect(__atomic_load_n(&gKbdDirectRect2Packed,__ATOMIC_ACQUIRE));
++    } else if (region.enabled()) {
++        s->pad=&region.config;
++        s->generation=region.generation;
++        if (!regionLease.live(hidNowMs64(),s->epoch) || region.generation!=regionLease.generation ||
++            s->rotation!=region.config.rotation)
++            s->blocked=true;
++    }
++    if (region.drainMask || s->epoch!=__atomic_load_n(&gRegionEpoch,__ATOMIC_ACQUIRE)) s->blocked=true;
++}
++
++// Goodix worker only, after HBP and before dispatch. The config here is
++// the applied lease, never a pending request. Observation cannot renew it.
++__attribute__((noinline))
++void opd2515_touch_flow_observe(const opd2515_touch::HbpEngineState *st,
++                                const opd2515_touch::HbpFrameOutput *out) {
++    namespace f=opd2515_flow;
++    if (out->turnPause) __atomic_fetch_add(&gTurnPause,1u,__ATOMIC_RELAXED);
++    if (out->areaRecheck) __atomic_fetch_add(&gAreaRecheck,out->areaRecheck,__ATOMIC_RELAXED);
++    if (out->areaStart) __atomic_fetch_add(&gAreaStart,out->areaStart,__ATOMIC_RELAXED);
++    if (out->areaAdmit) __atomic_fetch_add(&gAreaAdmit,out->areaAdmit,__ATOMIC_RELAXED);
++    if (out->areaLatch) __atomic_fetch_add(&gAreaLatch,out->areaLatch,__ATOMIC_RELAXED);
++    if (out->otherLatch) __atomic_fetch_add(&gOtherLatch,out->otherLatch,__ATOMIC_RELAXED);
++    if (out->satNew) __atomic_fetch_add(&gSatNew,out->satNew,__ATOMIC_RELAXED);
++    if (out->satHistory) __atomic_fetch_add(&gSatHistory,out->satHistory,__ATOMIC_RELAXED);
++    if (out->satResume) __atomic_fetch_add(&gSatResume,out->satResume,__ATOMIC_RELAXED);
++    if (out->satCancel) __atomic_fetch_add(&gSatCancel,out->satCancel,__ATOMIC_RELAXED);
++    switch (out->padStep) {
++        case opd2515_touch::kPadPause: __atomic_fetch_add(&gPadPause,1u,__ATOMIC_RELAXED); break;
++        case opd2515_touch::kPadResume: __atomic_fetch_add(&gPadResume,1u,__ATOMIC_RELAXED); break;
++        case opd2515_touch::kPadReject: __atomic_fetch_add(&gPadReject,1u,__ATOMIC_RELAXED); break;
++        default: break;
++    }
++    const bool live=region.enabled() &&
++        __atomic_load_n(&gActiveMode,__ATOMIC_ACQUIRE)==opd2515_touch::kModeTouch &&
++        regionLease.live(hidNowMs64(),__atomic_load_n(&gRegionEpoch,__ATOMIC_ACQUIRE)) &&
++        region.generation==regionLease.generation &&
++        region.config.rotation==(__atomic_load_n(&opd2515_touch_rotation,__ATOMIC_ACQUIRE)&3u);
++    gPadFlow.put(live ? f::classify(region.config,*st,*out) : f::Off);
++}
++
++// No touch identity, coordinates, raw slots or foreground information.
++// Only the first two lines form one accounting snapshot. The last line
++// samples neighbouring routing counters; do not subtract across stages.
++__attribute__((noinline))
++void opd2515_touch_flow_print(void) {
++    namespace f=opd2515_flow;
++    f::Snapshot s={};
++    if (!gPadFlow.snapshot(s)) {
++        sm8845_usbcon_printf("\r\n[flow] v=1 busy=1\r\n");
++        return;
++    }
++    sm8845_usbcon_printf("\r\n[flow] v=1 total=%u off=%u empty=%u out=%u palm=%u held=%u\r\n",
++        s.total,s.bin[f::Off],s.bin[f::Empty],s.bin[f::Output],s.bin[f::Palm],s.bin[f::Held]);
++    sm8845_usbcon_printf("[flow-rest] sat=%u edge=%u unstable=%u mixed=%u other=%u\r\n",
++        s.bin[f::Satellite],s.bin[f::Edge],s.bin[f::Unstable],s.bin[f::Mixed],s.bin[f::Other]);
++    sm8845_usbcon_printf("[flow-pad] on=%u rot=%u frames=%u reports=%u cancel=%u drain=%u pause=%u resume=%u reject=%u\r\n",
++        __atomic_load_n(&gRegionOn,__ATOMIC_ACQUIRE),
++        __atomic_load_n(&opd2515_touch_rotation,__ATOMIC_ACQUIRE)&3u,
++        __atomic_load_n(&gRegionFrames,__ATOMIC_RELAXED),
++        __atomic_load_n(&gRegionOutputs,__ATOMIC_RELAXED),
++        __atomic_load_n(&gPadCancels,__ATOMIC_RELAXED),
++        __atomic_load_n(&gPadDraining,__ATOMIC_RELAXED),
++        __atomic_load_n(&gPadPause,__ATOMIC_RELAXED),
++        __atomic_load_n(&gPadResume,__ATOMIC_RELAXED),
++        __atomic_load_n(&gPadReject,__ATOMIC_RELAXED));
++    // Event totals, not frame bins. Latches include the whole panel:
++    // the same tracked contact can cross the region edge before re-entry.
++    sm8845_usbcon_printf("[turn] pause=%u\r\n",__atomic_load_n(&gTurnPause,__ATOMIC_RELAXED));
++    sm8845_usbcon_printf("[continuity] recheck=%u start=%u admit=%u area=%u other=%u\r\n",
++        __atomic_load_n(&gAreaRecheck,__ATOMIC_RELAXED),
++        __atomic_load_n(&gAreaStart,__ATOMIC_RELAXED),
++        __atomic_load_n(&gAreaAdmit,__ATOMIC_RELAXED),
++        __atomic_load_n(&gAreaLatch,__ATOMIC_RELAXED),
++        __atomic_load_n(&gOtherLatch,__ATOMIC_RELAXED));
++    sm8845_usbcon_printf("[smartpalm] new=%u history=%u resumed=%u earlycancel=%u\r\n",
++        __atomic_load_n(&gSatNew,__ATOMIC_RELAXED),
++        __atomic_load_n(&gSatHistory,__ATOMIC_RELAXED),
++        __atomic_load_n(&gSatResume,__ATOMIC_RELAXED),
++        __atomic_load_n(&gSatCancel,__ATOMIC_RELAXED));
++}
++
++void opd2515_region_pad_service(bool sleeping) {
++    if (__atomic_load_n(&gStylusCancelledTouch,__ATOMIC_ACQUIRE) && !penExcludesFinger())
++        __atomic_store_n(&gStylusCancelledTouch,0u,__ATOMIC_RELEASE);
++    serviceRegion(sleeping);
++}
++
+ void opd2515_touch_hid_tick(void) {
+     if (__atomic_load_n(&gGestureNeedsTick, __ATOMIC_ACQUIRE) == 0u) return;
+     if (!__atomic_load_n(&gDriverMatched, __ATOMIC_ACQUIRE)) return;
+@@ -2289,6 +2546,9 @@ void opd2515_touch_hid_get_kbd_perf(uint32_t *p50Us, uint32_t *p95Us, uint32_t *
+ }
+
+ void opd2515_touch_hid_print_gesture_status(void) {
++    sm8845_usbcon_printf("[region] on=%u frames=%u reports=%u releases=%u bad_len=%u read=%u invalid=%u busy=%u reject=%u get=%u\r\n",
++        gRegionOn,gRegionFrames,gRegionOutputs,gRegionReleases,gRegionBadLen,gRegionBadRead,
++        gRegionMalformed,gRegionBusy,gRegionRejected,gRegionBadGet);
+     syncGestureConfigIfNeeded();
+     const auto &st = gGesture.stats;
+     const auto &c  = gGesture.cfg;
+diff --git a/board/opd2515/package/Opd2515TouchProbe.cpp b/board/opd2515/package/Opd2515TouchProbe.cpp
+index aaea87cbb5fa465c00e30bf8cae66464b985f07e..852f290455c7c43c163f88ad6d91d99c3282c91e 100644
+--- a/board/opd2515/package/Opd2515TouchProbe.cpp
++++ b/board/opd2515/package/Opd2515TouchProbe.cpp
+@@ -45,6 +45,12 @@ void opd2515_touch_hid_start(void);
+ void opd2515_touch_hid_set_mode(uint32_t mode); // 1=touch, 2=mouse, 3=both, 4=trackpad
+ uint32_t opd2515_touch_hid_get_mode(void);
+ void opd2515_touch_hid_tick(void);
++void opd2515_region_pad_service(bool sleeping);
++void opd2515_region_motion(uint8_t rotation, opd2515_region::PadMotion *out);
++void opd2515_smart_surface(opd2515_region::Surface *surface);
++void opd2515_touch_flow_observe(const opd2515_touch::HbpEngineState *st,
++                                const opd2515_touch::HbpFrameOutput *out);
++void opd2515_touch_flow_print(void);
+ void opd2515_touch_hid_print_status(void);
+ void opd2515_touch_hid_print_gesture_status(void);
+ void opd2515_touch_hid_get_kbd_perf(uint32_t *p50Us, uint32_t *p95Us, uint32_t *cnt);
+@@ -99,9 +105,9 @@ void opd2515_touch_set_sleep(int sleep) {
+     __atomic_store_n(&gTouchSleeping, sleep ? 1u : 0u, __ATOMIC_RELEASE);
+     if (!sleep && opd2515_touch_tap_wake != 0u) thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gTapLine)));   // tapWait()
+ }
+-static void (*volatile gTouchHidSink)(void *) = nullptr;
++static void (*volatile gTouchHidSink)(void *, uint32_t, opd2515_touch::HbpEngineState *) = nullptr;
+ static void *volatile gTouchHidCtx = nullptr;
+-void opd2515_touch_set_sink(void (*sink)(void *), void *ctx) {
++void opd2515_touch_set_sink(void (*sink)(void *, uint32_t, opd2515_touch::HbpEngineState *), void *ctx) {
+     gTouchHidCtx = ctx;
+     __atomic_store_n(&gTouchHidSink, sink, __ATOMIC_RELEASE);
+ }
+@@ -1228,6 +1234,10 @@ static int opd2515TouchUsbconCmd(const char *line) {
+         sm8845_usbcon_printf("\r\n[touch] mode=%s\r\n", modeName(opd2515_touch_hid_get_mode()));
+         return 1;
+     }
++    if (strcmp(arg, "flow") == 0) {
++        opd2515_touch_flow_print();
++        return 1;
++    }
+     if (strcmp(arg, "gesture") == 0) {
+         sm8845_usbcon_printf("\r\n");
+         opd2515_touch_hid_print_gesture_status();
+@@ -1962,7 +1972,11 @@ static void syncAndRunHbpCmr(GoodixSession *s, uint32_t rows, uint32_t cols) {
+
+ __attribute__((noinline))
+ static void runHbpProcessStep(GoodixSession *s, uint32_t rows, uint32_t cols, uint32_t nowMs) {
+-    opd2515_touch::processHbpFrame(s->hbp, s->delta, rows, cols, nowMs, s->hbpOut);
++    opd2515_region::PadMotion moving{};
++    opd2515_region_motion(s->hbp.cfg.displayRotation,&moving);
++    opd2515_region::Surface surface{};
++    opd2515_smart_surface(&surface);
++    opd2515_touch::processHbpFrame(s->hbp, s->delta, rows, cols, nowMs, s->hbpOut, moving, surface);
+ }
+
+ __attribute__((noinline))
+@@ -2089,8 +2103,8 @@ static bool handleGoodixResetFlag(GoodixSession *s) {
+         opd2515_touch_seq = opd2515_touch_seq + 1u;
+         gLastCnt = 0u;
+         if (gHidEnable && native_legacy_retirement_calls > 0) {
+-            if (void (*sink)(void *) = __atomic_load_n(&gTouchHidSink, __ATOMIC_ACQUIRE)) {
+-                sink(gTouchHidCtx);
++            if (auto sink = __atomic_load_n(&gTouchHidSink, __ATOMIC_ACQUIRE)) {
++                sink(gTouchHidCtx, 0u, nullptr);
+             }
+         }
+         return true;
+@@ -2352,7 +2366,13 @@ void touchBringupThread(void *, wait_result_t) {
+     uint32_t moveSeq = 0;
+     bool desktopRecalDone = false;
+     for (;;) {
+-        if (__atomic_load_n(&gTouchSleeping, __ATOMIC_ACQUIRE) != 0u) {
++        // Release a regional click or expire its lease even without finger IRQs.
++        // Disarm before tapWait can block; leave the native wake path in charge.
++        const bool asleep = __atomic_load_n(&gTouchSleeping, __ATOMIC_ACQUIRE) != 0u;
++        opd2515_region_pad_service(asleep);
++        if (asleep) {
++            // Never admit a pre-sleep pending swipe on the wake screen.
++            opd2515_touch::hbpCancelDeferredOnSleep(s->hbp);
+             if (opd2515_touch_tap_wake == 0u && s->tap.is == opd2515_touch::kRunning) {
+                 IOSleep(200);
+                 continue;
+@@ -2908,11 +2928,13 @@ void touchBringupThread(void *, wait_result_t) {
+         // Stages B-E: Watershed segmentation, 2nd-moment ellipse fitting, Hungarian global
+         // velocity-predicted tracking, and per-contact palm/satellite/edge-guard + single-slot cancel.
+         runHbpProcessStep(s, rows, cols, nowMs);
++        // Include quiet/rejected scans, not just frames which reach HID.
++        opd2515_touch_flow_observe(&s->hbp, &s->hbpOut);
+         gPalmRejects = s->hbp.stats.palmRejects + s->hbp.stats.palmSatRejects;
+         const uint32_t valid = s->hbpOut.count;
+         const uint32_t cancelMask = s->hbpOut.cancelMask;
+
+-        if (valid > 0u || prevCount > 0u || cancelMask != 0u) {
++        if (s->hbpOut.shouldPublish(prevCount)) {
+             gTouchEvents = gTouchEvents + 1;
+             gTouchValid = gTouchValid + 1;
+             gLastCnt = valid;
+@@ -2940,8 +2962,8 @@ void touchBringupThread(void *, wait_result_t) {
+             // Gate live HID dispatch until WindowServer has presented at least 1 desktop frame
+             // so boot-text OLED scan noise never interrupts macOS auto-login.
+             if (gHidEnable && native_legacy_retirement_calls > 0) {
+-                if (void (*sink)(void *) = __atomic_load_n(&gTouchHidSink, __ATOMIC_ACQUIRE)) {
+-                    sink(gTouchHidCtx);
++                if (auto sink = __atomic_load_n(&gTouchHidSink, __ATOMIC_ACQUIRE)) {
++                    sink(gTouchHidCtx, s->hbpOut.padOnlyMask, s->hbpOut.motionMask ? &s->hbp : nullptr);
+                 }
+             }
+
+diff --git a/tests/touch_eval_bench.cpp b/tests/touch_eval_bench.cpp
+index 4b2664857475d89d1885ebfdf34199ede4593cfe..22882dd11861fca3667a6781c561d6b21a4aa73d 100644
+--- a/tests/touch_eval_bench.cpp
++++ b/tests/touch_eval_bench.cpp
+@@ -15,6 +15,7 @@
+
+ #include "Opd2515TouchProto.h"
+ #include "Opd2515TouchHbp.h"
++#include "Opd2515TouchFlow.h"
+ #include "Opd2515TouchGesture.h"
+
+ #include <assert.h>
+@@ -1127,6 +1128,478 @@ static void assertStrictProductionGates(const BenchMetrics &m) {
+     assert(computeScore(m) == 100);
+ }
+
++// Diagnostic contract: replay the same S4 / S4b shapes as the production
++// palm tests. The observer sees a single physical rectangle, not all contacts.
++static void testTouchFlow() {
++    namespace f = opd2515_flow;
++    namespace r = opd2515_region;
++    NewPipeline p;
++    p.init();
++    int32_t x[5]={}, y[5]={}, ids[5]={};
++    r::Config cfg={{830,1100,1440,1920},r::active,0,14,0};
++    assert(r::valid(cfg));
++    f::Book counts={};
++    uint32_t ms=1000;
++    auto step=[&](double width, double height, bool outside, f::Reason expected) {
++        SimMatrix sm; sm.clear();
++        if (width>0) sm.addBlobPx(1100.0,1400.0,240.0,width,height);
++        if (outside) sm.addBlobPx(420.0,700.0,260.0,9.5,9.5);
++        p.step(sm,ms,x,y,ids); ms+=8;
++        const auto before=p.lastOut;
++        const auto reason=f::classify(cfg,p.hbp,p.lastOut);
++        assert(reason==expected && !memcmp(&before,&p.lastOut,sizeof(before)));
++        counts.put(reason);
++    };
++    step(0,0,false,f::Empty);
++    step(10.5,10.5,false,f::Output);
++    const auto bit=1u<<p.lastOut.ids[0];
++    step(27,31,true,f::Palm);
++    assert(p.lastOut.cancelMask==bit && p.lastOut.count==1u);
++    step(10,10,false,f::Held);
++    step(0,0,false,f::Empty);
++    ms+=300;
++    step(10.5,10.5,false,f::Output);
++    assert(p.lastOut.count==1u && !p.lastOut.cancelMask);
++    f::Snapshot snap={};
++    assert(counts.snapshot(snap) && snap.total==6 && snap.bin[f::Output]==2 &&
++           snap.bin[f::Empty]==2 && snap.bin[f::Palm]==1 && snap.bin[f::Held]==1);
++    // A nearby compact contact remains a satellite even after the first frame.
++    // Use the same palm and neighbour centres as S5, excluding the palm itself.
++    p.init();
++    cfg.rect={990,1530,1220,1780};
++    SimMatrix sm; sm.clear(); sm.addBlobPx(1320,1850,250,32,38);
++    p.step(sm,ms,x,y,ids);
++    // End the original track before the satellite arrives; otherwise
++    // Hungarian assignment can keep the old palm ID across two samples.
++    sm.clear();ms+=8;p.step(sm,ms,x,y,ids);
++    sm.addBlobPx(1120,1680,195,9,9);
++    for (int i=1;i<=2;++i) {
++        p.step(sm,ms+i*8u,x,y,ids);
++        assert(f::classify(cfg,p.hbp,p.lastOut)==f::Satellite);
++    }
++    sm.clear();p.step(sm,ms+32,x,y,ids);
++    sm.addBlobPx(1120,1680,195,9,9);p.step(sm,ms+400,x,y,ids);
++    assert(f::classify(cfg,p.hbp,p.lastOut)==f::Output);
++    cfg.corner=75;
++    assert(!f::inside(cfg,1219,1779));
++    printf("PASS: TouchFlow same-source classification, latch, independent finger, reuse and accounting\n");
++}
++
++// Route the real matrix and the resulting HID IDs through the floating pad.
++// A single wide sample in an established stroke must not synthesize a lift.
++static void testMovingPadPalm() {
++    namespace r = opd2515_region;
++    NewPipeline p;
++    r::Router pad{};
++    r::Lease l={{{830,1100,1440,1920},r::active,0,14,0},1700,1,4};
++    uint32_t ms=1000;
++    auto scan=[&](int px, int width) {
++        SimMatrix sm; sm.clear();
++        if (width>0) sm.addBlobPx(px,1800,240,width,width+1);
++        if (width<0) sm.delta[21*kCols+34]=100; // hysteresis alone, no clean finger
++        pad.sync(l,ms,4,true);
++        const auto mask=pad.movingFinger(l,ms,4,p.hbp.cfg.displayRotation);
++        hbpApplyMaskedCmr(p.hbp,sm.delta,kRows,kCols);
++        processHbpFrame(p.hbp,sm.delta,kRows,kCols,ms,p.lastOut,mask);
++        const auto &o=p.lastOut;
++        r::Frame f{};
++        if (o.shouldPublish(pad.padMask ? 1u : 0u))
++            pad.route(f,o.count,o.xs,o.ys,o.ids,o.strengths,o.widths01Mm,o.heights01Mm,o.cancelMask,ms);
++        assert(!f.pointer.buttons && !f.emitScreen);
++        ms+=8;
++        return f.pointer;
++    };
++    auto start=[&] {
++        p.init(); pad=r::Router{}; ms=1000;
++        for (int x=950;x<=1075;x+=25) scan(x,10);
++        assert(pad.padMask==1 && pad.gesture.motionUnlocked);
++        assert(pad.gesture.maxTravel>pad.gesture.cfg.tapMaxMovePx);
++    };
++    // A quantized single-finger reversal: one identical sample can leave the
++    // pointer stationary without ending a well-established stroke.
++    auto turn=[&] {
++        start();
++        scan(1100,10); scan(1100,10);
++        assert(pad.gesture.tpStillFrames==1 && pad.gesture.tpSpeedQ8>0);
++    };
++    turn();
++    const auto quiet=scan(1100,22);
++    assert(hbpBorderlineArea(p.hbp.blobs[0],p.hbp.cfg));
++    assert(p.lastOut.padStep==kPadPause && !p.lastOut.shouldPublish(1) &&
++           p.lastOut.turnPause && !p.lastOut.cancelMask && !quiet.relX && !quiet.relY);
++    const auto back=scan(1075,10);
++    assert(p.lastOut.padStep==kPadResume && !p.lastOut.cancelMask &&
++           p.lastOut.count==1 && p.lastOut.ids[0]==0 && p.lastOut.padOnlyMask==1);
++    assert(back.relX<0 && back.relX>=-80 && abs(back.relY)<=5);
++    scan(0,0);
++    assert(!pad.padMask && !pad.gesture.stats.taps && !pad.gesture.stats.rclicks);
++
++    // 18 x 19 mm here gives a clear non-palm signal but is not compact.
++    // Only the new turn path needs the stricter recovery rule.
++    for (int quietFrame=0;quietFrame<=1;++quietFrame) {
++        if (quietFrame) turn(); else start();
++        scan(1100,22);
++        assert(p.lastOut.padStep==kPadPause && p.lastOut.turnPause==bool(quietFrame));
++        scan(1100,18);
++        const auto &b=p.hbp.blobs[0];
++        assert(p.hbp.blobCount==1 && !b.isPalm && b.areaTaxels>12 &&
++               b.peakVal>=p.hbp.cfg.thresh*3/2);
++        if (quietFrame) assert(p.lastOut.padStep==kPadReject && p.lastOut.cancelMask==1 && !pad.padMask);
++        else assert(p.lastOut.padStep==kPadResume && !p.lastOut.cancelMask && pad.padMask==1);
++    }
++    turn(); scan(1095,22); // area-only but past the one-cell margin
++    assert(p.hbp.blobs[0].singlePalmSign && p.hbp.blobs[0].areaTaxels>=24 &&
++           p.lastOut.padStep==kPadNormal && p.lastOut.cancelMask==1 && !pad.padMask);
++    turn(); scan(1100,10); scan(1100,22); // two quiet scans are not a turn
++    assert(p.lastOut.cancelMask==1 && !pad.padMask);
++    turn(); scan(1100,30); // clear palm
++    assert(p.lastOut.cancelMask==1 && !pad.padMask);
++    turn(); scan(1100,22); scan(1100,22);
++    assert(p.lastOut.padStep==kPadReject && p.lastOut.cancelMask==1);
++    turn(); scan(1100,22); scan(0,0);
++    assert(p.lastOut.cancelMask==1 && !pad.padMask && !pad.gesture.stats.taps);
++    turn(); scan(1100,22); ms+=pad.gesture.cfg.pauseGapMs+1; scan(1075,10);
++    assert(p.lastOut.padStep==kPadReject && p.lastOut.cancelMask==1);
++    printf("PASS: single quiet turn, same ID and reverse motion; no rest, palm, timeout or lift bypass\n");
++    start();
++    const auto first=scan(1100,22);
++    assert(p.hbp.blobCount==1 && p.hbp.blobs[0].isPalm);
++    assert(p.lastOut.padStep==kPadPause && !p.lastOut.shouldPublish(1));
++    assert(!p.lastOut.cancelMask && pad.padMask==1 && !first.relX && !first.relY);
++    const auto resumed=scan(1125,10);
++    // 50 px travel, with one scan omitted; allow for smoothing lag and gain.
++    assert(resumed.relX>0 && resumed.relX<=160 && abs(resumed.relY)<=5);
++    assert(p.lastOut.padStep==kPadResume && pad.padMask==1 && !p.lastOut.cancelMask);
++    assert(p.lastOut.padOnlyMask==1);
++    // Ownership can be revoked after sampling. The recovered finger must
++    // not turn into mouse-down, and a separate screen contact must survive.
++    r::Frame input{};
++    input.n=2; input.id[0]=0; input.id[1]=2; input.x[1]=361; input.ew[1]=9;
++    pad.retainOwned(input,p.lastOut.padOnlyMask,true);
++    assert(input.n==2 && !input.cancel);
++    pad.retainOwned(input,p.lastOut.padOnlyMask,false);
++    assert(input.n==1 && input.id[0]==2 && input.x[0]==361 && input.ew[0]==9 && input.cancel==1);
++    scan(1140,10);
++    assert(p.lastOut.padOnlyMask==1);
++    // A new lease drains the entire old chord, not just this one scan.
++    auto draining=pad;
++    auto next=l; ++next.generation; next.config.gain++;
++    draining.sync(next,ms,4,true);
++    auto drain=[&](uint32_t n) {
++        r::Frame raw{},f{};
++        raw.n=n;
++        raw.x[0]=1140; raw.y[0]=1800; raw.id[0]=0;
++        raw.x[1]=880; raw.y[1]=1150; raw.id[1]=1;
++        draining.retainOwned(raw,n?1u:0u,true);
++        draining.route(f,raw.n,raw.x,raw.y,raw.id,raw.w,raw.ew,raw.eh,raw.cancel,ms);
++        assert(!f.emitScreen && !f.pointer.emitTrackpad && !f.pointer.buttons);
++        ms+=8;
++    };
++    drain(1); assert(draining.drainMask==1);
++    drain(2); assert(draining.drainMask==3);
++    drain(0); assert(!draining.drainMask);
++    scan(0,0);
++    assert(!pad.padMask && !pad.gesture.stats.taps && !p.lastOut.padOnlyMask);
++    start();
++    scan(1100,22); scan(0,-1);
++    assert(p.hbp.blobCount==1 && p.lastOut.padStep==kPadReject && p.lastOut.cancelMask==1);
++    start();
++    scan(1100,22); scan(1125,10); scan(1100,22);
++    assert(p.lastOut.cancelMask==1 && !pad.padMask);
++    start();
++    scan(1100,22); scan(1100,22);
++    assert(p.lastOut.padStep==kPadReject && p.lastOut.cancelMask==1 && !pad.padMask);
++    assert(hbpIsNearRecentPalm(p.hbp,1100,1800,ms));
++    scan(1100,10);
++    assert(!p.lastOut.count && !pad.padMask); // cancelled fingers stay cancelled
++    start();
++    scan(1100,30); // clear palm, never deferred
++    assert(p.lastOut.padStep==kPadNormal && p.lastOut.cancelMask==1);
++    start();
++    scan(1100,22); scan(0,0); // lift during uncertainty must cancel, not tap
++    assert(p.lastOut.cancelMask==1 && !pad.padMask && !pad.gesture.stats.taps);
++    start();
++    assert(!pad.movingFinger(l,l.until,4,0).mask && !pad.movingFinger(l,ms,4,1).mask);
++    assert(!pad.movingFinger(l,ms,5,0).mask);
++    scan(1100,22); l.until=ms; scan(1125,10);
++    assert(p.lastOut.padStep==kPadReject && p.lastOut.cancelMask==1 && !pad.padMask);
++    printf("PASS: moving RegionPad survives a single marginal palm sample without tap or jump\n");
++}
++
++// Use the pre-existing 22 x 23 and 10 x 11 matrix inputs in testMovingPadPalm.
++// Two isolated single-sign frames in ONE stroke must not be treated like
++// consecutive broad contact. A deferred landing must never be a new tap.
++static void testPadContinuity() {
++    namespace r=opd2515_region;
++    enum Run { Spaced, Consecutive, Alternating, Strong, Landing, Rest, Revoke,
++               NoPad, LostAtDispatch, ShortLift, OtherFinger, Rotate, Sleep, StaleOwner, WideStart };
++    unsigned failures=0;
++    for (int run=Spaced;run<=WideStart;++run) {
++        NewPipeline p; p.init();
++        r::Router pad{};
++        r::Lease l={{{830,1100,1440,1920},r::active,0,14,0},3200,1,4};
++        r::Surface surface{}; surface.pad=run==NoPad ? nullptr:&l.config;
++        surface.generation=1;
++        bool start=run>=Landing, admitted=false;
++        unsigned pauses=0, resumes=0, cancels=0, outputs=0, after=0;
++        for (int i=0;i<=140;++i) {
++            const uint32_t ms=1000+8*i;
++            const int phase=start?i%8:(i+2)%8;
++            const int x=run==Rest?1100:(!start && i<=6?950+25*i:1100-25*(phase<=4?phase:8-phase));
++            const bool weak=start ? i==0 : (i==6 || (run==Spaced && i==14) ||
++                (run==Consecutive && i==7) || (run==Alternating && i==8));
++            const int w=((run==Strong && i==14) || (run==WideStart && i==0))?30:weak?22:10;
++            SimMatrix sm; sm.clear();
++            const bool lift=i==140 || (run==ShortLift && admitted);
++            if (!lift) sm.addBlobPx(x,1800,240,w,w+1);
++            if (run==OtherFinger && i==2) sm.addBlobPx(1360,1250,240,10,11);
++            if (i==2 && run==Revoke) ++surface.generation;
++            if (i==2 && run==Rotate) surface.rotation=1;
++            if (i==3 && run==Sleep) hbpCancelDeferredOnSleep(p.hbp);
++            pad.sync(l,ms,4,true);
++            hbpApplyMaskedCmr(p.hbp,sm.delta,kRows,kCols);
++            const auto mask=pad.movingFinger(l,ms,4,0);
++            processHbpFrame(p.hbp,sm.delta,kRows,kCols,ms,p.lastOut,mask,surface);
++            auto &o=p.lastOut;
++            pauses+=o.padStep==kPadPause; resumes+=o.padStep==kPadResume;
++            cancels+=o.cancelMask!=0;
++            if (run==OtherFinger && i==2) {
++                // A distinct new contact may be reported; never the deferred one.
++                for (unsigned k=0;k<o.count;++k) assert(o.ys[k]<1500);
++                continue; // keep observing the original candidate until lift
++            }
++            if (o.count) {
++                ++outputs;
++                if (run==Spaced) assert(o.ids[0]==0 && (!admitted || i<7 || o.padOnlyMask==1));
++                if (start) {
++                    if (run==Sleep) {
++                        fprintf(stderr,"FAIL pre-sleep evidence survived wake\n");
++                        ++failures;
++                        break;
++                    }
++                    assert(run==Landing || run==ShortLift || run==LostAtDispatch || run==StaleOwner);
++                    assert(i>=3 && o.count==1 && o.motionMask==(1u<<unsigned(o.ids[0])));
++                }
++            }
++            r::Frame input{},f{};
++            input.n=o.count;input.cancel=o.cancelMask;
++            for (unsigned k=0;k<o.count;++k) {
++                input.x[k]=o.xs[k]; input.y[k]=o.ys[k]; input.id[k]=o.ids[k];
++                input.w[k]=o.strengths[k];input.ew[k]=o.widths01Mm[k];input.eh[k]=o.heights01Mm[k];
++            }
++            if (o.motionMask) {
++                auto dest=surface;
++                if (run==LostAtDispatch) dest.pad=nullptr;
++                if (run==StaleOwner) pad.observeNative(input.n,input.id);
++                const auto valid=hbpValidateSwipes(p.hbp,dest,input,pad);
++                if (run==StaleOwner) {
++                    if (valid || input.n || input.cancel!=o.motionMask) {
++                        fprintf(stderr,"FAIL inherited screen ID admitted\n"); ++failures;
++                    }
++                    pad.route(f,input.n,input.x,input.y,input.id,input.w,input.ew,input.eh,input.cancel,ms,valid);
++                    assert(!f.n && !f.pointer.buttons && !pad.padMask && f.cancel==o.motionMask);
++                    admitted=true;
++                    continue;
++                }
++                if (run==LostAtDispatch) assert(!valid && !input.n && input.cancel==o.motionMask);
++                else assert(valid==o.motionMask);
++            }
++            if (o.padOnlyMask) pad.retainOwned(input,o.padOnlyMask,true);
++            if (o.shouldPublish(pad.padMask ? 1u:0u))
++                pad.route(f,input.n,input.x,input.y,input.id,input.w,input.ew,input.eh,input.cancel,ms,o.motionMask);
++            assert(!f.emitScreen && !f.pointer.buttons && !pad.gesture.tapDragging);
++            if (start && !admitted && o.count) assert(!f.pointer.relX && !f.pointer.relY);
++            if (o.count) admitted=true;
++            if (i>=15 && (f.pointer.relX || f.pointer.relY)) ++after;
++            if (lift) break;
++        }
++        assert(!pad.padMask && !pad.gesture.stats.taps && !pad.gesture.stats.rclicks);
++        if (run==Spaced) {
++            if (pauses!=2 || resumes!=2 || cancels || outputs!=138 || !after) {
++                fprintf(stderr,"FAIL separated: pause=%u resume=%u cancel=%u out=%u movement=%u\n",
++                        pauses,resumes,cancels,outputs,after); ++failures;
++            }
++        } else if (!start) assert(cancels==1 && !after);
++        else if (run==Landing || run==ShortLift || run==LostAtDispatch) {
++            if (!admitted || (run==Landing ? !after : outputs!=1)) {
++                fprintf(stderr,"FAIL guarded landing #%d: out=%u movement=%u\n",run,outputs,after);
++                ++failures;
++            }
++        } else if (run==StaleOwner) assert(admitted && outputs==1);
++        else if (run!=Sleep) assert(!outputs);
++    }
++    assert(failures==0);
++    printf("PASS: isolated area transients, motion-only landing, repeated/strong palm, route change and lift\n");
++}
++
++// Repeat the S5 neighbour with an identical first frame. Only the independent
++// finger moves relative to the palm. A stale palm must not veto a new stroke.
++static void testSmartPalm() {
++    enum Scenario { Rest, Joined, Slide, History };
++    for (int scenario=Rest; scenario<=History; ++scenario) {
++        NewPipeline p; p.init();
++        int32_t x[5]={}, y[5]={}, id[5]={};
++        uint32_t ms=1000;
++        auto step=[&](bool palm,bool finger,int dx,int hand) {
++            SimMatrix sm; sm.clear();
++            if (palm) sm.addBlobPx(1320+hand,1850,250,32,38);
++            if (finger) sm.addBlobPx(1120+dx,1680,195,9,9);
++            ms+=8;
++            return p.step(sm,ms,x,y,id);
++        };
++        assert(!step(true,false,0,0));
++        if (scenario==History) assert(!step(false,false,0,0));
++        int first=-1, slot=-1;
++        for (int i=0;i<10;++i) {
++            const int dx=scenario==Rest ? 0 : -28*i;
++            const unsigned n=step(scenario!=History,true,dx,scenario==Joined?dx:0);
++            if (i==0 || scenario<=Joined) assert(n==0);
++            if (n && first<0) { first=i; slot=id[0]; }
++            if (first>=0) assert(n==1 && id[0]==slot && !p.lastOut.cancelMask);
++        }
++        if (scenario>=Slide) assert(first>0 && first<=4);
++        assert(!step(false,false,0,0));
++        assert(!p.obs.completedClicks);
++    }
++    // The guard used to revoke this slot even when only a stale record remained.
++    // The same broad, stationary contact beside a live palm must still cancel.
++    for (int live=0;live<2;++live) {
++        NewPipeline p; p.init();
++        int32_t x[5]={},y[5]={},id[5]={};
++        SimMatrix sm; sm.clear();
++        sm.addBlobPx(925,1600,240,18,18);
++        assert(p.step(sm,1000,x,y,id)==1);
++        if (live) sm.addBlobPx(1320,1850,250,32,38);
++        else hbpRecordPalm(p.hbp,1320,1850,1000);
++        assert(p.step(sm,1008,x,y,id)==unsigned(!live));
++        assert(p.lastOut.cancelMask==unsigned(live));
++        assert(p.lastOut.satCancel==unsigned(live));
++        sm.clear(); sm.addBlobPx(925,1600,240,10,10);
++        for (int t=1016;t<=1300;t+=8) assert(p.step(sm,t,x,y,id)==unsigned(!live));
++    }
++    // One weak shape cannot poison the next touchdown. A repeated one can.
++    for (int frames=1;frames<=2;++frames) {
++        NewPipeline p; p.init();
++        int32_t x[5]={},y[5]={},id[5]={};
++        SimMatrix sm; sm.clear(); sm.addBlobPx(1100,1800,240,22,23);
++        for (int i=0;i<frames;++i) assert(!p.step(sm,1000+i*8,x,y,id));
++        assert(p.hbp.blobs[0].isPalm && p.hbp.blobs[0].singlePalmSign);
++        sm.clear(); assert(!p.step(sm,1016,x,y,id));
++        sm.addBlobPx(925,1600,240,10,10);
++        assert(p.step(sm,1024,x,y,id)==unsigned(frames==1));
++        assert(p.lastOut.satHistory==unsigned(frames==2));
++    }
++    printf("PASS: SmartPalm independent swipe vs resting/co-moving fragments, weak history, cancel latch\n");
++}
++
++static void testSmartPalmRouting() {
++    namespace r=opd2515_region;
++    for (int extra=0;extra<2;++extra) {
++        TouchGestureEngine g{}; initGestureEngine(g);
++        g.cfg.enableTapToClick=true;
++        int32_t x[2]={720,930}, y[2]={1400,1400}, ids[2]={0,1};
++        processGestureFrame(g,kModeTrackpad,1,x,y,ids,1000,0,1);
++        x[0]+=115;
++        processGestureFrame(g,kModeTrackpad,1,x,y,ids,1064,0,1);
++        if (extra) processGestureFrame(g,kModeTrackpad,2,x,y,ids,1072,0,1);
++        const auto up=processGestureFrame(g,kModeTrackpad,0,x,y,ids,1080);
++        assert(!up.buttons && !g.stats.taps && !g.stats.rclicks);
++    }
++    {
++        TouchGestureEngine g{}; initGestureEngine(g);
++        int32_t x[5]={300,500,700,900,1100}, y[5]={1400,1400,1400,1400,1400}, ids[5]={0,1,2,3,4};
++        auto send=[&](uint32_t n,uint32_t ms,uint32_t moving) {
++            return processGestureFrame(g,kModeTouch,n,x,y,ids,ms,0,moving);
++        };
++        send(1,1000,1); x[0]+=115; send(1,1016,1); send(5,1024,1);
++        assert(send(0,1056,0).keyAction==kGestKeyNone);
++        send(5,1100,0);
++        assert(send(0,1130,0).keyAction==kGestKeyToggleKeyboard);
++        initGestureEngine(g);
++        g.cfg.enableTapToClick=true; g.cfg.enableEdgeFilter=true; g.cfg.edgeMarginPx=50;
++        x[0]=5;
++        processGestureFrame(g,kModeTrackpad,2,x,y,ids,1200,0,1);
++        processGestureFrame(g,kModeTrackpad,1,x+1,y+1,ids+1,1220,1,0);
++        assert(processGestureFrame(g,kModeTrackpad,0,x,y,ids,1240).buttons==1);
++        // A deferred swipe hidden at its first direct report must not turn
++        // into a one-scan screen Down when it finally leaves the bezel.
++        initGestureEngine(g);
++        g.cfg.enableEdgeFilter=true; g.cfg.edgeMarginPx=64;
++        x[0]=54; y[0]=1400; send(1,1400,1);
++        y[0]+=110; send(1,1408,1);
++        x[0]=108; const auto exit=send(1,1416,1);
++        assert(exit.suppressDirectTouch || (exit.edgeDropMask & 1));
++        send(0,1424,0);
++        const auto next=send(1,1432,0);
++        assert(!next.suppressDirectTouch && !(next.edgeDropMask & 1));
++    }
++    for (int scenario=0;scenario<6;++scenario) {
++        NewPipeline p; p.init();
++        r::Router pad{};
++        r::Lease l={{{830,1100,1440,1920},r::active,0,14,0},1900,1,4};
++        uint32_t ms=1000;
++        r::Surface surface{};
++        surface.pad=&l.config; surface.generation=1;
++        auto scan=[&](int dx) {
++            SimMatrix sm; sm.clear();
++            sm.addBlobPx(1320,1850,250,32,38);
++            if (dx>=0) sm.addBlobPx(1120-dx,1680,195,9,9);
++            pad.sync(l,ms,4,true);
++            hbpApplyMaskedCmr(p.hbp,sm.delta,kRows,kCols);
++            processHbpFrame(p.hbp,sm.delta,kRows,kCols,ms,p.lastOut,{},surface);
++            const auto &o=p.lastOut;
++            r::Frame f{};
++            if (scenario>=4 && o.motionMask) {
++                // The lease or routing may change after HBP, before delivery.
++                r::Frame input{}; input.n=o.count; input.id[0]=o.ids[0];
++                auto dest=surface;
++                if (scenario==4) dest.pad=nullptr;
++                else dest.rotation=1;
++                assert(!hbpValidateSwipes(p.hbp,dest,input,pad));
++                assert(!input.n && input.cancel==o.motionMask);
++                ms+=8;
++                return;
++            }
++            if (o.shouldPublish(pad.padMask?1u:0u))
++                pad.route(f,o.count,o.xs,o.ys,o.ids,o.strengths,o.widths01Mm,
++                          o.heights01Mm,o.cancelMask,ms,o.motionMask);
++            ms+=8;
++            assert(!f.pointer.buttons && !f.emitScreen && !pad.gesture.tapDragging);
++        };
++        scan(0);
++        pad.gesture.cfg.enableTapDrag=true;
++        pad.gesture.lastTapUpMs=ms-40;
++        pad.gesture.lastTapUpX=1090; pad.gesture.lastTapUpY=1690;
++        if (scenario==1) ++surface.generation;
++        for (int i=1;i<=5 && !p.lastOut.count;++i) scan(i*28);
++        if (scenario>=4) {
++            assert(p.lastOut.satResume==1);
++            scan(100);
++            assert(!p.lastOut.count && !pad.padMask);
++        } else if (scenario==1) {
++            assert(!pad.padMask && !p.lastOut.satResume);
++        } else {
++            assert(pad.padMask && p.lastOut.satResume && p.lastOut.motionMask==pad.padMask);
++            if (scenario==2) { ++surface.generation; scan(95); }
++            if (scenario==3) {
++                for (int d=90;d<=390;d+=30) scan(d);
++                assert(pad.padMask && !p.lastOut.cancelMask); // owner across border
++            }
++        }
++        if (scenario!=2) scan(-1); // immediate lift, revoked before down, normal up
++        assert(!pad.padMask && !pad.gesture.stats.taps);
++        assert(bool(p.lastOut.cancelMask)==(scenario==0 || scenario==2));
++        l.config.corner=50;
++        assert(!surface.key(1439,1919));
++        surface.mode=kModeTrackpad; surface.key1=l.config.rect;
++        assert(!surface.key(950,1600));
++        assert(surface.key(400,1600));
++        surface.blocked=true;
++        assert(!surface.key(400,1600));
++    }
++    printf("PASS: SmartPalm immediate lift, tap-drag exclusion, surface revocation and border\n");
++}
++
+ } // namespace
+
+ int main(int argc, char **argv) {
+@@ -1142,6 +1615,11 @@ int main(int argc, char **argv) {
+         return replayRecordedFile(replayPath);
+     }
+
++    testTouchFlow();
++    testSmartPalm();
++    testSmartPalmRouting();
++    testMovingPadPalm();
++    testPadContinuity();
+     BenchMetrics newM = runFullSuite<NewPipeline>(true);
+     if (doCompare || jsonPath) {
+         BenchMetrics oldM = runFullSuite<LegacyPipeline>(false);
+diff --git a/tests/touch_host_test.cpp b/tests/touch_host_test.cpp
+index 359e6f6788cec893a7b3a0f5d655222c9b69c8c7..4873bd7ea7fa6104d62197271f6846d78ece9db3 100644
+--- a/tests/touch_host_test.cpp
++++ b/tests/touch_host_test.cpp
+@@ -4,6 +4,7 @@
+
+ #include "Opd2515TouchProto.h"
+ #include "Opd2515TouchGesture.h"
++#include "Opd2515RegionPad.h"
+
+ #include <assert.h>
+ #include <stdint.h>
+@@ -1688,7 +1689,85 @@ static void testVirtualTrackpadTapPolicyPreventsMacosClickingLockout() {
+     }
+ }
+
++// Lease, mixed direct/relative slots, native cancel, sleep and timed releases.
++// The tap trace and relative-button semantics come from the stock OPD test
++// testTrackpadTapClickDoubleTapDragAndTwoFingerRClick above.
++static void testRegionalPointer() {
++    namespace r=opd2515_region;
++    using namespace opd2515_kbd;
++    constexpr auto desc=r::makeDescriptor();
++    const uint8_t base[]={OPD2515_VENDOR_CTRL_WITH_KBD_DESC};
++    // RegionPad v1 feature as shipped with the original RemoteDeck client.
++    const uint8_t tail[]={0x85,9,0x09,4,0x15,0,0x26,255,0,0x75,8,0x95,15,0xb1,2,0xc0};
++    static_assert(sizeof(desc.bytes)==sizeof(base)-1+sizeof(tail),"control descriptor size");
++    assert(memcmp(desc.bytes,base,sizeof(base)-1)==0);
++    assert(memcmp(desc.bytes+sizeof(base)-1,tail,sizeof(tail))==0);
++    r::Channel ch={};r::Lease l={};r::Router pad={};
++    r::Config c={{400,800,950,1250},r::active|r::reverse,80,14,0},decoded={};
++    r::Packet p={};r::encode(c,p);
++    assert(r::decode(p,decoded) && r::same(decoded,c));
++    p[9]^=1; assert(!r::decode(p,decoded));
++    auto invalid=c;invalid.rect={0,0,1679,2519};r::encode(invalid,p);
++    assert(!r::decode(p,decoded));
++    assert(ch.write(c,950,11) && ch.read(l) && !pad.sync(l,950,11,true));
++    assert(pad.enabled() && !pad.gesture.cfg.naturalScroll && !pad.gesture.cfg.enableTapDrag);
++    int32_t x[]={600,320,880}, y[]={1000,1100,910}, ids[]={0,3,1},w[]={17,23,20};
++    uint8_t ew[]={1,2,3},eh[]={4,5,6};
++    auto frame=[&](unsigned n,unsigned ms,unsigned cancel=0u) {
++        r::Frame out={};
++        pad.route(out,n,x,y,ids,w,ew,eh,cancel,ms);
++        return out;
++    };
++    assert(!frame(1,1000).emitScreen);
++    x[0]=602;y[0]=1001;
++    assert(!frame(1,1030).emitScreen);
++    auto f=frame(0,1060);
++    assert(!f.emitScreen && f.pointer.emitTrackpad && f.pointer.buttons==1);
++    assert(!pad.tick(1083).emitTrackpad);
++    auto o=pad.tick(1084);assert(o.emitTrackpad && !o.buttons);
++    x[0]=940;f=frame(2,1180);
++    assert(f.n==1 && f.id[0]==3 && f.w[0]==23 && f.ew[0]==2 && f.eh[0]==5);
++    assert(ch.write(c,1182,11) && ch.read(l) && !pad.sync(l,1182,11,true));
++    x[0]=980;x[1]=550;f=frame(2,1188);
++    assert(f.id[0]==3 && f.x[0]==550 && f.pointer.relX>0 && !f.pointer.buttons);
++    f=frame(0,1220,1u<<3);assert(f.emitScreen && f.cancel==(1u<<3) && !f.pointer.buttons);
++    x[0]=940;y[0]=1240;f=frame(1,1300);assert(f.n==1 && f.id[0]==0);
++    frame(0,1312);
++    x[0]=510;y[0]=1020;frame(1,1400);f=frame(0,1430,1u);
++    assert(!f.pointer.buttons && !f.emitScreen);
++    frame(2,1500);f=frame(0,1550);assert(f.pointer.buttons==2);
++    o=pad.tick(1574);assert(o.emitTrackpad && !o.buttons);
++    frame(2,1600); y[0]+=35;y[1]+=35;f=frame(2,1610);
++    assert(f.pointer.scrollV && !f.pointer.buttons && !f.emitScreen);
++    frame(0,1620);
++    assert(ch.write(c,1700,11) && ch.read(l) && !pad.sync(l,1700,11,true));
++    frame(3,1750);x[0]+=35;x[1]+=35;x[2]+=35;f=frame(3,1760);
++    assert(f.pointer.buttons==1 && !f.emitScreen);
++    assert(!pad.sync(l,2449,11,true) && pad.sync(l,2450,11,true));
++    assert(!pad.enabled() && !pad.sync(l,2451,11,true));
++    f=frame(1,2452);assert(!f.emitScreen && !f.pointer.emitTrackpad);
++    frame(0,2454);
++    pad.observeNative(1,ids);
++    assert(ch.write(c,2500,11) && ch.read(l) && !pad.sync(l,2500,11,true));
++    f=frame(1,2510);assert(f.n==1 && !f.pointer.emitTrackpad);
++    frame(0,2520);f=frame(1,2530);assert(!f.emitScreen);
++    assert(!pad.sync(l,2531,12,true) && !pad.enabled());
++    assert(!frame(0,2540).pointer.emitTrackpad);
++    for (uint8_t rot=0;rot<4;rot++) {
++        c.rotation=rot; c.rect=logicalRectToSensorRect({0.5,0.5,0.75,0.75},90*rot);
++        assert(r::valid(c));
++        int32_t lx,ly,px,py;
++        logicalBoundsForRotation(rot,lx,ly);
++        logicalToPhysPx(lx*3/4-5,ly*3/4-5,rot,px,py);
++        assert(r::resizeCorner(c,px,py));
++        logicalToPhysPx(lx*5/8,ly*5/8,rot,px,py);
++        assert(!r::resizeCorner(c,px,py) && directRectContains(c.rect,px,py));
++    }
++    printf("PASS: region ID9 dual routes, lease expiry, corner x4, slot reuse, button release, scroll/drag/cancel\n");
++}
++
+ int main() {
++    testRegionalPointer();
+     testSingleTapPreservesLiftCoordinatesAndConfidence();
+     testMultiTouchSlotPinningNoSwapOrStuckFinger();
+     testClampingAndDescriptorLayout();
+@@ -1710,6 +1789,6 @@ int main() {
+     testGoodixHbpHeaderResetAndSpiPlan();
+     testKernelGestureActionSeqNoStaleReplay();
+     testVirtualTrackpadTapPolicyPreventsMacosClickingLockout();
+-    printf("PASS: touch_host_test (21/21 suites: T0-T4 + 1-Euro + palm + 0.998^ms + 4-way iPadOS + trackpad stabilizer + 4-way trajectories + GT9966 HBP header/reset/SPI plan + gesture action seq no-stale-replay + virtual trackpad tap policy 100%% GREEN)\n");
++    printf("PASS: touch_host_test (22/22 suites: RegionPad + T0-T4 + 1-Euro + palm + 0.998^ms + 4-way iPadOS + trackpad stabilizer + 4-way trajectories + GT9966 HBP header/reset/SPI plan + gesture action seq no-stale-replay + virtual trackpad tap policy 100%% GREEN)\n");
+     return 0;
+ }

@@ -127,5 +127,39 @@ private:
     uint32_t last_ = 0;
 };
 
+// Optional post-delivery policy for a trackpad. The host still owns contact
+// matching, deliberate cancellation, normal lift and all event generation.
+// Never construct this for a prediction, a suppressed down or a palm.
+class RoutedStroke {
+public:
+    enum class Origin : uint8_t { ordinary, recovered };
+    enum class Action : uint8_t { keep, motion_only, cancel, silent };
+
+    // Both tokens must be nonzero and include a generation. A reusable HID
+    // slot or a rectangle alone is not an identity. Discard on physical lift.
+    constexpr RoutedStroke(uint64_t track, uint64_t surface, Origin origin) noexcept
+        : track_(track), surface_(surface), origin_(origin) {}
+
+    // Shape is deliberately not an input. Crossing an edge is not a new
+    // target while the router still owns the original contact.
+    [[nodiscard]] Action follow(uint64_t track, uint64_t surface) noexcept {
+        if (!track_ || !surface_) return Action::silent;
+        if (track != track_ || surface != surface_) return cancel();
+        return origin_ == Origin::ordinary ? Action::keep : Action::motion_only;
+    }
+
+    // Cancel the old owner exactly once, never the replacement contact.
+    [[nodiscard]] Action cancel() noexcept {
+        if (!track_ || !surface_) return Action::silent;
+        track_ = 0;
+        return Action::cancel;
+    }
+
+private:
+    uint64_t track_;
+    uint64_t surface_;
+    Origin origin_;
+};
+
 } // namespace smartpalm
 #endif

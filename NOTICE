@@ -11,6 +11,11 @@ customized OPD2515 touch driver. Its reference profile uses conventions from:
   board/opd2515/package/Opd2515TouchHbp.h
   SPDX-License-Identifier: BSD-2-Clause-Patent
 
+The patches in ports/opd2515 reproduce the touch-only driver and host-test
+changes against that baseline. The synthetic corner probe uses the test
+geometry contributed by zhjw0801 in the upstream project's pull request #397:
+  https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/397
+
 See LICENSE for the original notices, terms and disclaimer. SmartPalm is
 independent, not an official OPPO, Apple or UniXNU release. The standalone
 interface, tests and diagram differ from the original driver. No vendor
