@@ -6,7 +6,11 @@
 
 A tablet sees a small contact next to a palm. Is it a finger moving on its own, or another part of the same hand moving with it? A distance threshold alone can't tell. SmartPalm compares the motion of the two contacts **before the driver reports a new touch**.
 
-![Two synthetic traces. The tip moves 48 pixels in both. With a stationary palm the filter starts motion; with an equally moving palm it holds.](docs/motion.svg)
+![The orange line flattens in portrait mode. Below, two simulated gestures show how the drivers handle a swipe and a change of grip.](docs/figures/near-palm-swipe.png)
+
+**a · Device test.** The finger kept moving, but the pointer stalled. In portrait mode, the trackpad sent no pointer updates for 1.525 seconds. Both runs used the same driver.
+
+**b–c · Simulation.** The SmartPalm prototype picked up the swipe on the third scan. PadGuard missed it. Neither driver mistook a change of grip for a swipe.
 
 ## Try it in 30 seconds
 
@@ -16,6 +20,8 @@ cd SmartPalm
 c++ -std=c++17 -Iinclude examples/compare.cpp -o ./smartpalm-demo
 ./smartpalm-demo
 ```
+
+![Two synthetic traces. The tip moves 48 pixels in both. With a stationary palm the filter starts motion; with an equally moving palm it holds.](docs/motion.svg)
 
 ```text
 Synthetic traces | Same tip, different palm
