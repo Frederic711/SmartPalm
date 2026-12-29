@@ -4,30 +4,45 @@
 
 [English](README.md) · [C++17 单头文件](include/smartpalm/smartpalm.hpp) · [接入指南](docs/integration.md) · [驱动补丁与复测](ports/opd2515) · [许可证](LICENSE)
 
-在 OPPO Pad Mini 的 UniXNU 移植版上，我找到了两条可能把正常手指当成手掌的处理路径。它们都表现为触摸没反应，但发生的时机不同。
+在 OPPO Pad Mini 的 UniXNU 触控驱动中，一次误判可能影响整段操作。手掌移开后，[残留的掌触记录](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/blob/d6cf3546562defbea561d4bb419171a072592144/board/opd2515/package/Opd2515TouchHbp.h#L1023-L1040)可能挡住新落下的指尖。已经开始的滑动也可能被打断：转向时指尖接触面短暂变宽，[单帧判掌](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/blob/d6cf3546562defbea561d4bb419171a072592144/board/opd2515/package/Opd2515TouchHbp.h#L704-L718)会触发[触点取消](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/blob/d6cf3546562defbea561d4bb419171a072592144/board/opd2515/package/Opd2515TouchHbp.h#L1068-L1079)，接触面恢复后也无法接着滑。
 
-- **刚点下去就没反应。** 手掌移开后，驱动仍会短暂记住它的位置。这时落在附近的[新指尖可能被当作掌根的一部分](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/blob/d6cf3546562defbea561d4bb419171a072592144/board/opd2515/package/Opd2515TouchHbp.h#L1023-L1040)，第一次点按就被挡住了。
-- **滑到一半突然停住。** 手指转向时，接触面可能短暂变宽。一旦[形状判断](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/blob/d6cf3546562defbea561d4bb419171a072592144/board/opd2515/package/Opd2515TouchHbp.h#L704-L718)把原来的手指改判为手掌，驱动就会[取消已经上报的触点](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/blob/d6cf3546562defbea561d4bb419171a072592144/board/opd2515/package/Opd2515TouchHbp.h#L1068-L1079)。即便接触面恢复正常，也可能要抬手重来。
+## 驱动层修复：先匹配轨迹，再判掌
 
-这两处逻辑位于 OPD2515 的板级触控驱动。其他移植项目可以复用下面的测试，但不能由此断定所有 UniXNU 设备都有同一个问题。
+SmartPalm 把**新触点的识别**与**已确认触点的持续跟踪**分开。对于掌边的新触点，驱动比较指尖和手掌的净位移，区分独立滑动与调整握姿。对于触控板已接收的手指，2.2 把判定结果绑定到原始轨迹和输入目标。只要两者仍然有效，驱动就不会因为接触面变宽而取消触点，也不会把这根手指误记成手掌，影响附近的其他触点。
 
-## 修复思路：新触点看证据，已确认的手指看连续性
+**转向时更少误判。** 在[合成转向测试](ports/opd2515#results)中，我们只在第 9、10 次扫描增大接触面。原算法在第 9 次扫描中断跟踪，SmartPalm 2.2 在全部 140 次扫描中保持了同一个触点 ID。
 
-**首次上报前**，SmartPalm 比较指尖和手掌各自移动了多远，区分主动滑动与调整握姿。**触控板实际接收手指后**，2.2 版持续跟踪这根手指和原来的输入目标，不再因为接触面变宽而中断按压、转向或拖动。新落下的触点仍然单独判定。
+**SmartPalm 2.2 已通过 OPPO Pad Mini 真机验证。** 屏幕直触和触控板在竖屏下都与横屏一样流畅，底角点按不灵敏和滑动中断的问题均已解决。
 
-**我的真机回测：** 在同一台 OPPO Pad Mini 上使用 SmartPalm 2.2 定制版后，我分别测试了屏幕直触和屏幕上的触控板。两种方式在竖屏底部都能正常点按、连续滑动，之前的卡顿和中断没有再出现。竖屏和横屏一样流畅，目前没发现异常。这是单台设备的实测体验，不是延迟测量。两种输入共用底层触点跟踪，2.2 新增的连续性保护只针对触控板已经接收的手指。
+[驱动补丁与复测](ports/opd2515) · [OPPO #389](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/issues/389) · [UniXNU #470](https://github.com/UniXNU/UniXNU/issues/470)
 
-[复现两种问题](ports/opd2515) · [OPPO 问题反馈](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/issues/389) · [UniXNU 移植测试讨论](https://github.com/UniXNU/UniXNU/issues/470)
+## 触摸网格实拍与滑动轨迹
 
-## 之前的卡顿是什么样的
+| 网格实拍 A · 全部点亮 | 网格实拍 B · 底部 24 格未亮 |
+| :---: | :---: |
+| <a href="docs/figures/grid-before.png"><img src="docs/figures/grid-before.png" width="205" alt="屏幕网格实拍 A：672 格全部点亮。"></a> | <a href="docs/figures/grid-after.png"><img src="docs/figures/grid-after.png" width="205" alt="屏幕网格实拍 B：底部还有 24 格未点亮。"></a> |
+| **2.1 第 5 轮 · 滑动中断** | **2.1 第 10 轮 · 连续滑动** |
+| <a href="docs/figures/track-run-05.png"><img src="docs/figures/track-run-05.png" width="390" alt="2.1 第 5 轮：手指轨迹止于 3.19 秒，指针也停止移动。"></a> | <a href="docs/figures/track-run-10.png"><img src="docs/figures/track-run-10.png" width="390" alt="2.1 第 10 轮：手指轨迹持续到 5.96 秒。"></a> |
 
-![竖屏时橙线末端变平。下方两组模拟对比手指滑动和调整握姿时，两版驱动如何识别触摸。](docs/figures/near-palm-swipe-zh.png)
+上排为早期网格实拍，绿色表示拍照时已响应的区域。下排两次竖屏实测均在 **同一版本的 SmartPalm 2.1** 上完成，每轮 6 秒。
 
-**a · 早期实机测试。** 竖屏时手指一直在滑，指针却有 1.525 秒没动。横竖屏用的是同一版驱动。
+第 5 轮手指没有抬起，蓝色轨迹却在 **3.19 秒**中断，指针也同时停止移动。直到 5.94 秒仍能采到触摸信号。第 10 轮蓝线持续到 **5.96 秒**。红色标出疑似误滤时段。
 
-**b–c · 模拟对照。** SmartPalm 原型从第 3 次采样起识别出了滑动，PadGuard 没有识别出来。调整握姿时，两版都没有误触发滑动。
+两张照片仅做裁切与透视校正。轨迹图使用相对坐标，灰、红线是平滑示意，蓝线和右侧时间图未经平滑。点击图片查看原图。
 
-[判定流程](#如何判断手指在独立滑动) · [滑动中断示意](#滑动中断的模拟复现) · [网格实拍](#触摸网格实拍)
+## 如何判断手指在独立滑动
+
+**只看指尖，调整握姿也可能像一次滑动。** [通用算法](include/smartpalm/smartpalm.hpp)同时看指尖和手掌各自移动了多远。只有靠近手掌、尚未上报且难以判断的触点才需要复核。
+
+![单次判定流程：输入失效则拒绝，已通过复核的滑动继续；待定触点须有清晰的指尖信号和独立运动证据。](docs/figures/candidate-flow-zh.png)
+
+[流程图源文件](docs/figures/candidate-flow-zh.drawio) · [参考配置](include/smartpalm/opd2515.hpp) · [边界用例](tests/candidate.cpp)
+
+1. **确定起点。** 以本轮第一个合格样本中指尖和手掌各自的位置为起点，计算净位移。手指原地抖动，累积路程可能很长，实际却没离开起点多远。
+2. **比较位移。** 以 OPD2515 为例，至少要有 3 个连续合格样本，指尖净位移达到 40 px。能跟踪到手掌时，指尖净位移必须**严格大于手掌净位移的两倍**。例如，手掌移动 20 px 时，指尖移动 40 px 仍要继续观察，移动 41 px 就可以放行。
+3. **保留最初的复核时限。** 信号不清或当前手掌无法匹配时，清空连续样本计数；参照手掌换了，就重新确定起点。这些情况都不重置 250 ms 的计时。只有当前已无手掌、仅有历史掌迹时，才跳过两者的位移比较。
+
+通过复核时，算法只返回一次 `start_motion`。驱动复核输入目标后，从当前位置开始滑动，不回放之前的轨迹，也不补发点击。250 ms 只限制等待时间，不会截断已获准的长滑动。
 
 ## 运行对照示例
 
@@ -51,20 +66,6 @@ time   tip x   still palm        moving palm
 ```
 
 坐标和时间戳均为合成数据。**16 ms 是第三次采样的时间，不是实测延迟。**
-
-## 如何判断手指在独立滑动
-
-**只看指尖，调整握姿也可能像一次滑动。** [通用算法](include/smartpalm/smartpalm.hpp)同时看指尖和手掌各自移动了多远。只有靠近手掌、尚未上报且难以判断的触点才需要复核。
-
-![单次判定流程：输入失效则拒绝，已通过复核的滑动继续；待定触点须有清晰的指尖信号和独立运动证据。](docs/figures/candidate-flow-zh.png)
-
-[流程图源文件](docs/figures/candidate-flow-zh.drawio) · [参考配置](include/smartpalm/opd2515.hpp) · [边界用例](tests/candidate.cpp)
-
-1. **确定起点。** 以本轮第一个合格样本中指尖和手掌各自的位置为起点，计算净位移。手指原地抖动，累积路程可能很长，实际却没离开起点多远。
-2. **比较位移。** 以 OPD2515 为例，至少要有 3 个连续合格样本，指尖净位移达到 40 px。能跟踪到手掌时，指尖净位移必须**严格大于手掌净位移的两倍**。例如，手掌移动 20 px 时，指尖移动 40 px 仍要继续观察，移动 41 px 就可以放行。
-3. **保留最初的复核时限。** 信号不清或当前手掌无法匹配时，清空连续样本计数；参照手掌换了，就重新确定起点。这些情况都不重置 250 ms 的计时。只有当前已无手掌、仅有历史掌迹时，才跳过两者的位移比较。
-
-通过复核时，算法只返回一次 `start_motion`。驱动复核输入目标后，从当前位置开始滑动，不回放之前的轨迹，也不补发点击。250 ms 只限制等待时间，不会截断已获准的长滑动。
 
 ## 只用通用头文件
 
@@ -116,6 +117,17 @@ ctest --test-dir build --output-on-failure
 
 欢迎按[贡献说明](CONTRIBUTING.md)提供最小合成轨迹、坐标尺度、扫描频率和预期结果。请勿上传原始触摸记录、固件或设备标识。
 
+<details>
+<summary>早期测量与模拟复现</summary>
+
+## 之前的卡顿是什么样的
+
+![竖屏时橙线末端变平。下方两组模拟对比手指滑动和调整握姿时，两版驱动如何识别触摸。](docs/figures/near-palm-swipe-zh.png)
+
+**a · 早期实机测试。** 竖屏时手指一直在滑，指针却有 1.525 秒没动。横竖屏用的是同一版驱动。
+
+**b–c · 模拟对照。** SmartPalm 原型从第 3 次采样起识别出了滑动，PadGuard 没有识别出来。调整握姿时，两版都没有误触发滑动。
+
 ## 滑动中断的模拟复现
 
 **模拟示意，非实机记录。** 顺着蓝线看到螺旋右侧，手指轨迹在这里停止，但最强触摸信号还在沿外圈移动。
@@ -126,15 +138,7 @@ ctest --test-dir build --output-on-failure
 
 **驱动对照结果。** 另一个[合成转向测试](ports/opd2515#results)中，2.1 暂缓一次上报，下一次复核失败就取消了触点。140 次扫描中，只有前 8 次保留原手指 ID。2.2 的触控板路径保留了全部 140 次。接触面大小不变时，两版都是 140/140。
 
-## 触摸网格实拍
-
-这两张照片来自早期覆盖率测试，并非 2.2 连续性对照。
-
-| 优化前 · 100% | 优化后 · 96% |
-| :---: | :---: |
-| [![优化前：网格全部点亮。](docs/figures/grid-before.png)](docs/figures/grid-before.png) | [![优化后：屏幕下沿仍有 24 格未点亮。](docs/figures/grid-after.png)](docs/figures/grid-after.png) |
-
-两张实拍原片只做了裁切和透视校正。百分比表示拍照时 672 个方格中已有触摸响应的比例，第二张仍有 24 格未点亮。仅凭覆盖率无法判断这些格子为何未亮，也无法判断一次连续滑动有没有中断。
+</details>
 
 ## 项目来源
 

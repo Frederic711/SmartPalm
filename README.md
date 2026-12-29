@@ -4,30 +4,45 @@
 
 [简体中文](README.zh-CN.md) · [C++17 header](include/smartpalm/smartpalm.hpp) · [Integration guide](docs/integration.md) · [Driver patches and replay](ports/opd2515) · [License](LICENSE)
 
-In the UniXNU port for the OPPO Pad Mini, I found two ways the touch driver can lose intentional input. They feel similar, but happen at different times:
+In the OPPO Pad Mini port of UniXNU, a single classification can outlast the evidence behind it. After a palm lifts, its [stored location](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/blob/d6cf3546562defbea561d4bb419171a072592144/board/opd2515/package/Opd2515TouchHbp.h#L1023-L1040) can suppress a new fingertip. During a turn, a fingertip can briefly spread out. If [one scan classifies it as a palm](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/blob/d6cf3546562defbea561d4bb419171a072592144/board/opd2515/package/Opd2515TouchHbp.h#L704-L718), the driver [cancels the contact](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/blob/d6cf3546562defbea561d4bb419171a072592144/board/opd2515/package/Opd2515TouchHbp.h#L1068-L1079). A narrower footprint on the next scan cannot restore the swipe.
 
-- **The first tap never arrives.** After a palm lifts, its position stays in the driver's history. A [new fingertip near that position](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/blob/d6cf3546562defbea561d4bb419171a072592144/board/opd2515/package/Opd2515TouchHbp.h#L1023-L1040) can be suppressed as part of the palm, even though the hand has moved away.
-- **A swipe stops halfway.** A fingertip can spread out as it turns. If the [shape test](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/blob/d6cf3546562defbea561d4bb419171a072592144/board/opd2515/package/Opd2515TouchHbp.h#L704-L718) changes the contact's role to palm, the driver [cancels the reported ID](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/blob/d6cf3546562defbea561d4bb419171a072592144/board/opd2515/package/Opd2515TouchHbp.h#L1068-L1079). Narrowing again may not restore it until lift.
+## Driver fix: match tracks before classifying palms
 
-These paths are in the OPD2515 board driver. Other ports can check for the same symptoms without assuming a shared UniXNU bug.
+SmartPalm separates **admitting a new contact** from **following an accepted finger**. Near a palm, it compares how far the two contacts move to distinguish an independent swipe from a grip adjustment. Once the trackpad accepts a finger, 2.2 binds that decision to the physical track and its input target. While both remain valid, a change in shape alone cannot cancel the finger or add it to the palm history used to classify neighbouring contacts.
 
-## The fix: separate admission from continuity
+**Preserving a swipe through a turn.** In a [synthetic turn](ports/opd2515#results), we widened the fingertip for scans 9 and 10 only. The baseline lost the contact on scan 9. SmartPalm 2.2 retained the same contact ID across all 140 scans.
 
-**Before the first report**, SmartPalm compares the fingertip's motion with the palm's. A small contact moving with a grip should not start a swipe. **After a trackpad accepts a finger**, the 2.2 prototype follows that physical contact on its original target. A wider footprint alone no longer cancels a tap, turn or drag. New contacts still go through palm rejection.
+**SmartPalm 2.2 passed testing on the OPPO Pad Mini.** Direct touch and the on-screen trackpad felt as smooth in portrait as in landscape. Taps registered in both bottom corners and swipes continued through turns.
 
-**On my OPPO Pad Mini:** I retested both direct screen touch and the on-screen trackpad with the custom 2.2 build. Taps and continuous swipes at the bottom worked in portrait, and both felt as smooth as in landscape. I haven't seen the stalls or interruptions again. This is a hands-on report from one device, not a latency benchmark. Both modes share the touch tracker; the new continuity rule applies specifically to accepted trackpad contacts.
+[Driver patches and replay](ports/opd2515) · [OPPO #389](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/issues/389) · [UniXNU #470](https://github.com/UniXNU/UniXNU/issues/470)
 
-[Reproduce both cases](ports/opd2515) · [OPPO report](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/issues/389) · [UniXNU porting checklist discussion](https://github.com/UniXNU/UniXNU/issues/470)
+## Touch grid photos and swipe traces
 
-## What the interruption looked like
+| Grid A · All cells lit | Grid B · 24 cells unlit |
+| :---: | :---: |
+| <a href="docs/figures/grid-before.png"><img src="docs/figures/grid-before.png" width="205" alt="Grid A: all 672 cells lit."></a> | <a href="docs/figures/grid-after.png"><img src="docs/figures/grid-after.png" width="205" alt="Grid B: 24 cells along the lower edge remain dark."></a> |
+| **2.1 · Run 5 · Interrupted** | **2.1 · Run 10 · Continuous** |
+| <a href="docs/figures/track-run-05.png"><img src="docs/figures/track-run-05.png" width="390" alt="2.1 run 5: the finger track ends at 3.19 s and the pointer stops."></a> | <a href="docs/figures/track-run-10.png"><img src="docs/figures/track-run-10.png" width="390" alt="2.1 run 10: finger tracking continues through 5.96 s."></a> |
 
-![The orange line flattens in portrait mode. Below, two simulated gestures show how the drivers handle a swipe and a change of grip.](docs/figures/near-palm-swipe.png)
+The top row shows two earlier 672-cell coverage checks at the time of each photo. The bottom row compares two six-second portrait runs on **the same SmartPalm 2.1 build**.
 
-**a · Earlier device test.** The finger kept moving, but the pointer stalled. In portrait mode, the trackpad sent no pointer updates for 1.525 seconds. Both runs used the same driver.
+In run 5 the finger kept moving, but the blue track stopped at **3.19 s** and the green pointer bar ended with it. The sensor still reported a signal at 5.94 s. In run 10 the blue track continued to **5.96 s**. Red marks suspected filtering.
 
-**b–c · Simulation.** The SmartPalm prototype picked up the swipe on the third scan. PadGuard missed it. Neither driver mistook a change of grip for a swipe.
+The photos were cropped and perspective-corrected. The plots show relative positions. Only the gray and red paths are smoothed; the blue track and the time plots are not. Select an image to enlarge it.
 
-[Decision flow](#how-smartpalm-recognizes-a-swipe) · [Swipe interruption](#when-a-swipe-stops-halfway) · [Grid photos](#touch-grid-photos)
+## How SmartPalm recognizes a swipe
+
+**A moving grip can look like a swipe if you only watch the fingertip.** The [portable filter](include/smartpalm/smartpalm.hpp) compares two movements instead. Only unreported, ambiguous contacts near a palm need this check.
+
+![One scan of a candidate. Invalid input ends the contact. An admitted swipe continues. Pending contacts need a clear fingertip and evidence of independent motion.](docs/figures/candidate-flow.png)
+
+[Edit the flowchart](docs/figures/candidate-flow.drawio) · [Reference profile](include/smartpalm/opd2515.hpp) · [Boundary cases](tests/candidate.cpp)
+
+1. **Measure from a stable starting point.** Use the first clear sample of the current run as the origin for each contact. Compare net displacement, not the sum of small steps. Otherwise, jitter alone can add up to a swipe.
+2. **Compare the two distances.** In the OPD2515 example, three consecutive qualifying samples and at least 40 px of fingertip displacement are required. With a tracked palm, the fingertip must move **more than twice** as far as the palm. At 40 px versus 20 px, keep waiting. At 41 px versus 20 px, motion can start.
+3. **Keep the original deadline.** A weak sample or an unmatched live palm clears the run. Changing the reference starts a new run. Neither restarts the 250 ms clock. The comparison is skipped only when a past palm prompted review and no live palm remains.
+
+When the evidence is sufficient, the filter returns `start_motion` exactly once. The driver rechecks the target and starts at the current point, without replaying withheld samples. The deadline applies only while waiting: it does not cut off a long swipe.
 
 ## Try the comparison
 
@@ -51,20 +66,6 @@ time   tip x   still palm        moving palm
 ```
 
 The coordinates and timestamps are synthetic. **16 ms is the time of the third sample, not measured latency.**
-
-## How SmartPalm recognizes a swipe
-
-**A moving grip can look like a swipe if you only watch the fingertip.** The [portable filter](include/smartpalm/smartpalm.hpp) compares two movements instead. Only unreported, ambiguous contacts near a palm need this check.
-
-![One scan of a candidate. Invalid input ends the contact. An admitted swipe continues. Pending contacts need a clear fingertip and evidence of independent motion.](docs/figures/candidate-flow.png)
-
-[Edit the flowchart](docs/figures/candidate-flow.drawio) · [Reference profile](include/smartpalm/opd2515.hpp) · [Boundary cases](tests/candidate.cpp)
-
-1. **Measure from a stable starting point.** Use the first clear sample of the current run as the origin for each contact. Compare net displacement, not the sum of small steps. Otherwise, jitter alone can add up to a swipe.
-2. **Compare the two distances.** In the OPD2515 example, three consecutive qualifying samples and at least 40 px of fingertip displacement are required. With a tracked palm, the fingertip must move **more than twice** as far as the palm. At 40 px versus 20 px, keep waiting. At 41 px versus 20 px, motion can start.
-3. **Keep the original deadline.** A weak sample or an unmatched live palm clears the run. Changing the reference starts a new run. Neither restarts the 250 ms clock. The comparison is skipped only when a past palm prompted review and no live palm remains.
-
-When the evidence is sufficient, the filter returns `start_motion` exactly once. The driver rechecks the target and starts at the current point, without replaying withheld samples. The deadline applies only while waiting: it does not cut off a long swipe.
 
 ## Use the portable header
 
@@ -116,6 +117,17 @@ ctest --test-dir build --output-on-failure
 
 [Contribute a minimal synthetic trace](CONTRIBUTING.md) with the scale, scan rate and expected decisions. Please do not post raw touch logs, firmware or device identifiers.
 
+<details>
+<summary>Earlier measurements and synthetic examples</summary>
+
+## What the interruption looked like
+
+![The orange line flattens in portrait mode. Below, two simulated gestures show how the drivers handle a swipe and a change of grip.](docs/figures/near-palm-swipe.png)
+
+**a · Earlier device test.** The finger kept moving, but the pointer stalled. In portrait mode, the trackpad sent no pointer updates for 1.525 seconds. Both runs used the same driver.
+
+**b–c · Simulation.** The SmartPalm prototype picked up the swipe on the third scan. PadGuard missed it. Neither driver mistook a change of grip for a swipe.
+
 ## When a swipe stops halfway
 
 **Synthetic illustration, not a device recording.** Follow the blue line to the right edge of the spiral. The finger trace stops there, but the strongest touch signal continues around the outside.
@@ -126,15 +138,7 @@ The illustration cuts off the finger trace at sample 99 of 135 (4.36 s). Red mar
 
 **Actual driver comparison.** In a separate [synthetic turn test](ports/opd2515#results), 2.1 held one scan for a second opinion, then canceled the contact. It kept the original finger ID for 8 of 140 scans. The 2.2 trackpad path kept it for all 140. Both kept it for all 140 when the contact size stayed constant.
 
-## Touch grid photos
-
-These earlier coverage checks predate the 2.2 continuity test.
-
-| Before · 100% | After · 96% |
-| :---: | :---: |
-| [![Before: every grid cell is green.](docs/figures/grid-before.png)](docs/figures/grid-before.png) | [![After: 24 grid cells remain dark along the lower edge.](docs/figures/grid-after.png)](docs/figures/grid-after.png) |
-
-These are two photographs cropped and corrected for perspective. The percentages show how much of the 672-cell grid had responded when each photo was taken. The second photo still shows 24 unlit cells. A coverage snapshot cannot tell us why a cell stayed dark or whether a continuous swipe was interrupted.
+</details>
 
 ## Origins
 

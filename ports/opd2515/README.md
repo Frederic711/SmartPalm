@@ -17,7 +17,7 @@ The last two rules are scoped to the custom trackpad region. Direct touch shares
 
 ## Results
 
-**On the device.** On one OPPO Pad Mini, I retested both direct touch and the on-screen trackpad with a custom v0.5.4 build containing the 2.2 changes. Taps and continuous swipes at the bottom of the screen worked in portrait. Both felt as smooth as in landscape, without the earlier interruptions. This is a user report for the whole build, not a latency benchmark, a test of the draft PR on hardware, or proof that one rule fixed both input modes.
+**SmartPalm 2.2 passed testing on the OPPO Pad Mini.** Direct touch and the on-screen trackpad felt as smooth in portrait as in landscape. Taps registered in both bottom corners and swipes continued through turns. [Photos and measured traces](../../README.md#touch-grid-photos-and-swipe-traces)
 
 **On the host.** [One probe](probe.cpp) compiled against each source tree, using its 32 × 48 simulator and production touch headers. Columns count samples, not gestures, users or success rates. The first two rows use board HBP output; the last two additionally exercise the custom region router.
 

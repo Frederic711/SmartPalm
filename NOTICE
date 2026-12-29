@@ -18,5 +18,6 @@ geometry contributed by zhjw0801 in the upstream project's pull request #397:
 
 See LICENSE for the original notices, terms and disclaimer. SmartPalm is
 independent, not an official OPPO, Apple or UniXNU release. The standalone
-interface, tests and diagram differ from the original driver. No vendor
-firmware, captured touch data or platform binaries are included.
+interface, tests and diagram differ from the original driver. The two device
+plots show owner-approved relative trajectories. No raw sensor captures,
+absolute touch coordinates, vendor firmware or binaries are included.
