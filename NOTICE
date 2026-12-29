@@ -1,0 +1,17 @@
+SmartPalm
+Copyright (c) 2026, SmartPalm contributors.
+Maintained by Frederic711 (https://github.com/Frederic711).
+
+This repository extracts and adapts the near-palm motion decision from a
+customized OPD2515 touch driver. Its reference profile uses conventions from:
+
+  UniXNU and OPPO Pad Mini (OPD2515) Native macOS Port contributors
+  https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release
+  Baseline: 7e0a8cf8b012ea79647175bd08f7fefdd4ed3bd4
+  board/opd2515/package/Opd2515TouchHbp.h
+  SPDX-License-Identifier: BSD-2-Clause-Patent
+
+See LICENSE for the original notices, terms and disclaimer. SmartPalm is
+independent, not an official OPPO, Apple or UniXNU release. The standalone
+interface, tests and diagram differ from the original driver. No vendor
+firmware, captured touch data or platform binaries are included.

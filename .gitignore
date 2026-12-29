@@ -1,0 +1,16 @@
+/build*/
+/out/
+.DS_Store
+.cache/
+*.o
+*.dSYM/
+*.log
+*.img
+*.bin
+*.dbr
+*.hbp
+*.key
+*.pem
+.env
+.env.*
+/smartpalm-demo

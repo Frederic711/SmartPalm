@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="280" viewBox="0 0 840 280" role="img" aria-labelledby="title desc">
+  <title id="title">Same fingertip movement, different palm movement</title>
+  <desc id="desc">Synthetic example at 0, 8 and 16 ms. In both cases the fingertip moves from x = 100 to 124 to 148 pixels. A: The palm stays at x = 300. Output: HOLD, HOLD, START MOTION. B: The palm moves from x = 300 to 324 to 348 pixels. Output: HOLD, HOLD, HOLD. Displacement is relative to each contact's own starting point. Overlapping markers indicate equal displacement, not equal position.</desc>
+
+  <rect x=".5" y=".5" width="839" height="279" rx="12" fill="#F8FAFD" stroke="#D9E2EB"/>
+  <path d="M24 49H816 M420 64V256" stroke="#D9E2EB"/>
+
+  <g font-family="Arial, Helvetica, sans-serif" font-size="15" fill="#14283F">
+    <text x="24" y="31" font-weight="700">Synthetic example</text>
+    <text x="174" y="31" fill="#455B70">X displacement from start (px)</text>
+
+    <!-- The palm's open square surrounds the fingertip dot when the traces coincide. -->
+    <path d="M562 26H600" stroke="#205CCB" stroke-width="3"/>
+    <circle cx="581" cy="26" r="4.5" fill="#205CCB"/>
+    <text x="610" y="31">Fingertip</text>
+    <path d="M711 26H749" stroke="#037862" stroke-width="3" stroke-dasharray="8 6"/>
+    <rect x="724" y="20" width="12" height="12" fill="#F8FAFD" stroke="#037862" stroke-width="2.5"/>
+    <text x="759" y="31">Palm</text>
+
+    <!-- Identical axes: 130 units per 8 ms, 42 units per 24 px. -->
+    <g id="independent">
+      <text x="24" y="78" font-size="18" font-weight="700">A. Fingertip moves alone</text>
+      <path d="M80 106H340 M80 148H340 M80 190H340 M80 106V190 M210 106V190 M340 106V190" fill="none" stroke="#D9E2EB"/>
+      <g fill="#455B70" text-anchor="end">
+        <text x="60" y="111">+48</text>
+        <text x="60" y="153">+24</text>
+        <text x="60" y="195">0</text>
+      </g>
+
+      <path d="M80 190L210 148L340 106" fill="none" stroke="#205CCB" stroke-width="3"/>
+      <path d="M80 190H340" stroke="#037862" stroke-width="3" stroke-dasharray="8 6"/>
+      <g fill="#F8FAFD" stroke="#037862" stroke-width="2.5">
+        <rect x="74" y="184" width="12" height="12"/>
+        <rect x="204" y="184" width="12" height="12"/>
+        <rect x="334" y="184" width="12" height="12"/>
+      </g>
+      <g fill="#205CCB">
+        <circle cx="80" cy="190" r="4"/>
+        <circle cx="210" cy="148" r="4.5"/>
+        <circle cx="340" cy="106" r="4.5"/>
+      </g>
+
+      <g text-anchor="middle" fill="#455B70">
+        <text x="80" y="219">0 ms</text>
+        <text x="210" y="219">8 ms</text>
+        <text x="340" y="219">16 ms</text>
+      </g>
+      <g text-anchor="middle" font-size="14" font-weight="700">
+        <text x="80" y="249">HOLD</text>
+        <text x="210" y="249">HOLD</text>
+        <text x="340" y="249" fill="#174EAF">START MOTION</text>
+      </g>
+    </g>
+
+    <g id="co-moving" transform="translate(420 0)">
+      <text x="24" y="78" font-size="18" font-weight="700">B. Fingertip moves with the palm</text>
+      <path d="M80 106H340 M80 148H340 M80 190H340 M80 106V190 M210 106V190 M340 106V190" fill="none" stroke="#D9E2EB"/>
+      <g fill="#455B70" text-anchor="end">
+        <text x="60" y="111">+48</text>
+        <text x="60" y="153">+24</text>
+        <text x="60" y="195">0</text>
+      </g>
+
+      <path d="M80 190L210 148L340 106" fill="none" stroke="#205CCB" stroke-width="3"/>
+      <path d="M80 190L210 148L340 106" fill="none" stroke="#037862" stroke-width="3" stroke-dasharray="8 6"/>
+      <g fill="#F8FAFD" stroke="#037862" stroke-width="2.5">
+        <rect x="74" y="184" width="12" height="12"/>
+        <rect x="204" y="142" width="12" height="12"/>
+        <rect x="334" y="100" width="12" height="12"/>
+      </g>
+      <g fill="#205CCB">
+        <circle cx="80" cy="190" r="4"/>
+        <circle cx="210" cy="148" r="4"/>
+        <circle cx="340" cy="106" r="4"/>
+      </g>
+
+      <g text-anchor="middle" fill="#455B70">
+        <text x="80" y="219">0 ms</text>
+        <text x="210" y="219">8 ms</text>
+        <text x="340" y="219">16 ms</text>
+      </g>
+      <g text-anchor="middle" font-size="14" font-weight="700">
+        <text x="80" y="249">HOLD</text>
+        <text x="210" y="249">HOLD</text>
+        <text x="340" y="249">HOLD</text>
+      </g>
+    </g>
+  </g>
+</svg>
