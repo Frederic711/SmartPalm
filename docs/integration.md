@@ -37,6 +37,37 @@ A single weak palm sign can block a contact on the current scan without affectin
 
 A held contact that lifts is discarded. Never replay a pending down/up pair. Latch **no tap** for the entire gesture involving a promoted contact, even when the finger count changes or the frame clock pauses. Do not reuse a canceled external ID in the same report. Call `reset()` only after lift, or destroy the instance.
 
+## Motion-only delivery
+
+Use [`MotionContact`](../include/smartpalm/motion.hpp) instead of calling
+`Candidate` directly when a port can route **relative motion separately from
+contacts**. Do not send either a normal down or an up for the recovered track.
+If the host can only synthesize a touchscreen tap, leave recovery off.
+
+1. Create one instance per unpublished ambiguous contact. Pass a calibrated
+   `Config` and a maximum inter-sample gap in milliseconds (1 through
+   2³¹−1). The gap guards tracking continuity, not the initial decision deadline.
+   Ordinary touches and known palms stay in the existing driver path.
+2. Call `update(track, sample)` on measured positions in time order.
+   Use nonzero generation tokens for the physical track and `sample.surface`.
+   Change the latter on rotation, route replacement or authorization change.
+   Before admission a weak shape restarts the evidence run. After admission
+   a shape change alone does not interrupt a real measurement. Never forward
+   predictions, held coordinates or a lost track as measured input.
+3. `quiet` does nothing. `anchor` starts at the current sample with zero travel.
+   For `move`, apply only `dx` and `dy` to a dedicated relative-motion sink
+   after checking that the original route is still allowed. Do not mix the
+   recovered contact into touch counts, clicks, scrolling or drag recognition.
+4. Call `finish()` on lift, tracker loss, suspension or revocation, including
+   when no more samples arrive. A hard palm (`Quality::blocked`), changed
+   identity or target, backward clock or excessive gap closes the stream too.
+   A previously anchored stream returns `stop` once; discard the anchor without synthesizing a button release. A closed instance stays silent until discarded. Start a new
+   instance **only for a new physical contact**.
+
+The [host adapters](../ports/host) show how to source measurements on two
+controllers. The [lifecycle tests](../tests/motion.cpp) exercise a turn,
+duplicate timestamp, slot reuse, target replacement, hard block and lost scan.
+
 ## Motion rule
 
 Let F and P be net displacements of the tip and the reference palm, respectively, since the first qualifying scan in the current run. With a tracked palm the gate is:

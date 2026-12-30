@@ -1,12 +1,27 @@
 # SmartPalm
 
-**手指还在滑，为什么指针却停了？**
+**面向多种触控驱动的防误触组件**
 
-[English](README.md) · [C++17 单头文件](include/smartpalm/smartpalm.hpp) · [接入指南](docs/integration.md) · [驱动补丁与复测](ports/opd2515) · [许可证](LICENSE)
+[English](README.md) · [C++17 核心](include/smartpalm/smartpalm.hpp) · [接入指南](docs/integration.md) · [驱动补丁与复测](ports/opd2515) · [双驱动回放](ports/host) · [许可证](LICENSE)
+
+**SmartPalm 用于区分主动滑动和调整握姿。** 这是一个供触控驱动使用的 C++17 头文件组件。驱动负责跟踪触点、拦截明确的掌触；SmartPalm 只复核手掌附近尚未上报、难以判断的小触点。
+
+## 同一套判定，两种触控驱动
+
+[主机对照回放](ports/host)中，我们保持指尖测量值不变，只去掉手掌位移比较。两套驱动的回放都出现了同一个差异：只看指尖会把调整握姿当作滑动；比较两者的位移后，调整握姿不再产生移动，主动滑动的起步也没有推迟。
+
+| 合成输入 | OPD2515 | Novatek NT36532E |
+| --- | --- | --- |
+| 指尖滑动，手掌静止 | 第 3 个样本建立起点，之后移动 7 次 | 第 3 个样本建立起点，之后移动 7 次 |
+| 指尖与手掌一起移动 | 无移动 | 无移动 |
+
+[`MotionContact`](include/smartpalm/motion.hpp) 只输出相对位移，不生成按下或点击。它以确认时的位置为起点，遇到超时、跟踪中断或输入目标变化时只结束一次。每个场景取 10 个样本，这不是硬件延迟测试。参见[接入约定](docs/integration.md#motion-only-delivery)和[复测步骤](ports/host#reproduce)。
+
+## 真机案例：OPPO Pad Mini
 
 在 OPPO Pad Mini 的 UniXNU 触控驱动中，一次误判可能影响整段操作。手掌移开后，[残留的掌触记录](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/blob/d6cf3546562defbea561d4bb419171a072592144/board/opd2515/package/Opd2515TouchHbp.h#L1023-L1040)可能挡住新落下的指尖。已经开始的滑动也可能被打断：转向时指尖接触面短暂变宽，[单帧判掌](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/blob/d6cf3546562defbea561d4bb419171a072592144/board/opd2515/package/Opd2515TouchHbp.h#L704-L718)会触发[触点取消](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/blob/d6cf3546562defbea561d4bb419171a072592144/board/opd2515/package/Opd2515TouchHbp.h#L1068-L1079)，接触面恢复后也无法接着滑。
 
-## 驱动层修复：先匹配轨迹，再判掌
+### 驱动层修复：先匹配轨迹，再判掌
 
 SmartPalm 把**新触点的识别**与**已确认触点的持续跟踪**分开。对于掌边的新触点，驱动比较指尖和手掌的净位移，区分独立滑动与调整握姿。对于触控板已接收的手指，2.2 把判定结果绑定到原始轨迹和输入目标。只要两者仍然有效，驱动就不会因为接触面变宽而取消触点，也不会把这根手指误记成手掌，影响附近的其他触点。
 
@@ -92,7 +107,7 @@ int main() {
 
 ## 接入触摸驱动
 
-单头文件库不依赖操作系统接口，不分配堆内存，也不做浮点运算。
+通用核心不依赖操作系统接口，不分配堆内存，也不做浮点运算。
 
 1. **上报前**：驱动负责分割和跟踪触点、拦截明确的手掌，普通手指仍走原有流程。只有在当前或近期掌触附近出现**尚未上报、身份不确定**的触点时，才为它单独创建一个 `Candidate`。
 2. **每次扫描**：传入触点质量、位置、时间戳和当前输入目标标识。标识应包含屏幕方向，一旦改变，候选触点就会被取消。只有因历史掌迹进入复核、当前已无手掌时，才用 `Palm::history()` 跳过手掌位移比较。当前有手掌但无法匹配轨迹时，用 `Palm::unresolved()`。

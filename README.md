@@ -1,12 +1,27 @@
 # SmartPalm
 
-**Why can a swipe stop while your finger is still moving?**
+**Cross-device palm rejection for touch drivers**
 
-[简体中文](README.zh-CN.md) · [C++17 header](include/smartpalm/smartpalm.hpp) · [Integration guide](docs/integration.md) · [Driver patches and replay](ports/opd2515) · [License](LICENSE)
+[简体中文](README.zh-CN.md) · [C++17 header](include/smartpalm/smartpalm.hpp) · [Integration guide](docs/integration.md) · [Driver patches and replay](ports/opd2515) · [Two-controller replay](ports/host) · [License](LICENSE)
+
+**SmartPalm distinguishes a deliberate swipe from a change of grip.** It is a header-only C++17 component for touch drivers. The driver tracks contacts and identifies definite palms. SmartPalm reviews only ambiguous neighbours that have not yet been reported.
+
+## One policy, two touch controllers
+
+In a [paired host replay](ports/host), we kept the fingertip measurements fixed and switched off just the palm comparison. With measurements from **both** controllers, the tip-only control admitted the moving grip as a swipe. Comparing the two movements kept the grip silent without delaying the independent swipe.
+
+| Synthetic input | OPD2515 | Novatek NT36532E |
+| --- | --- | --- |
+| Tip moves, palm stays still | Anchor on sample 3, then 7 moves | Anchor on sample 3, then 7 moves |
+| Tip and palm move together | No motion | No motion |
+
+[`MotionContact`](include/smartpalm/motion.hpp) turns the decision into relative movement, never a press or tap. It starts at the current position, rejects stale samples and stops once when tracking or the target changes. See the [delivery contract](docs/integration.md#motion-only-delivery) and [reproduction commands](ports/host#reproduce). The table covers ten observations per case, not hardware latency.
+
+## Device case study: OPPO Pad Mini
 
 In the OPPO Pad Mini port of UniXNU, a single classification can outlast the evidence behind it. After a palm lifts, its [stored location](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/blob/d6cf3546562defbea561d4bb419171a072592144/board/opd2515/package/Opd2515TouchHbp.h#L1023-L1040) can suppress a new fingertip. During a turn, a fingertip can briefly spread out. If [one scan classifies it as a palm](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/blob/d6cf3546562defbea561d4bb419171a072592144/board/opd2515/package/Opd2515TouchHbp.h#L704-L718), the driver [cancels the contact](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/blob/d6cf3546562defbea561d4bb419171a072592144/board/opd2515/package/Opd2515TouchHbp.h#L1068-L1079). A narrower footprint on the next scan cannot restore the swipe.
 
-## Driver fix: match tracks before classifying palms
+### Driver fix: match tracks before classifying palms
 
 SmartPalm separates **admitting a new contact** from **following an accepted finger**. Near a palm, it compares how far the two contacts move to distinguish an independent swipe from a grip adjustment. Once the trackpad accepts a finger, 2.2 binds that decision to the physical track and its input target. While both remain valid, a change in shape alone cannot cancel the finger or add it to the palm history used to classify neighbouring contacts.
 
@@ -69,7 +84,7 @@ The coordinates and timestamps are synthetic. **16 ms is the time of the third s
 
 ## Use the portable header
 
-The library is a single C++17 header with no OS dependencies, heap allocation or floating-point math.
+The core is a C++17 header with no OS dependencies, heap allocation or floating-point math.
 
 The [core](include/smartpalm/smartpalm.hpp) needs tracked contacts, not raw sensor frames. This complete example reproduces the stationary-palm case without a device profile:
 
